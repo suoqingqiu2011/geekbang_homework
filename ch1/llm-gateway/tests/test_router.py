@@ -188,3 +188,116 @@ async def test_all_candidates_missing_key_raises():
             p.api_key_env = "GATEWAY_UNSET_KEY_XYZ"
     with pytest.raises(ModelUnavailableError):
         await router.route(None, _models(), providers)
+
+
+# ─────────────────────────────────────────────────────────────
+# ★ 按任务类型 / 任务标签选择候选链
+# ─────────────────────────────────────────────────────────────
+_TASK_TYPES = {
+    "code": ["pricey-a", "cheap-a"],
+    "only_cheap": ["cheap-a"],
+    "missing": ["no-such-model", "cheap-a"],
+    "all_missing": ["no-such-model"],
+}
+_TASK_TAGS = {
+    "premium": ["pricey-a"],
+    "budget": ["cheap-a", "pricey-a"],
+}
+
+
+async def test_task_type_selects_chain_in_order():
+    """task_type 命中后只保留链内候选，并保持链内声明顺序（贵模型在前也优先）。"""
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        task_type="code", task_type_routes=_TASK_TYPES,
+    )
+    assert [c.model_name for c in cands] == ["pricey-a", "cheap-a"]
+
+
+async def test_task_type_limits_candidates_to_chain():
+    """链只列出一个模型时，链外模型不会进入候选。"""
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        task_type="only_cheap", task_type_routes=_TASK_TYPES,
+    )
+    assert [c.model_name for c in cands] == ["cheap-a"]
+
+
+async def test_task_tag_selects_chain():
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        task_tags=["premium"], task_tag_routes=_TASK_TAGS,
+    )
+    assert [c.model_name for c in cands] == ["pricey-a"]
+
+
+async def test_task_type_and_tags_merge_dedupe():
+    """task_type 链在前，task_tags 依次追加并去重。"""
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        task_type="code", task_tags=["budget", "premium"],
+        task_type_routes=_TASK_TYPES, task_tag_routes=_TASK_TAGS,
+    )
+    # code: [pricey-a, cheap-a] + budget: [cheap-a, pricey-a] + premium: [pricey-a]
+    assert [c.model_name for c in cands] == ["pricey-a", "cheap-a"]
+
+
+async def test_unknown_task_falls_back_to_default_scoring():
+    """未配置的 task_type / tag 不报错，回退默认评分路由（成本优先）。"""
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        task_type="nope", task_type_routes=_TASK_TYPES,
+    )
+    assert [c.model_name for c in cands] == ["cheap-a", "pricey-a"]
+
+    cands2 = await router.route(
+        None, _models(), _providers(),
+        task_tags=["unknown-tag"], task_tag_routes=_TASK_TAGS,
+    )
+    assert [c.model_name for c in cands2] == ["cheap-a", "pricey-a"]
+
+
+async def test_task_chain_skips_unknown_models():
+    """链内未配置的模型名被跳过；仍有可用模型时按链继续。"""
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        task_type="missing", task_type_routes=_TASK_TYPES,
+    )
+    assert [c.model_name for c in cands] == ["cheap-a"]
+
+
+async def test_task_chain_all_unknown_falls_back():
+    """链内模型全不存在 → 回退默认评分路由，而非 503。"""
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        task_type="all_missing", task_type_routes=_TASK_TYPES,
+    )
+    assert [c.model_name for c in cands] == ["cheap-a", "pricey-a"]
+
+
+async def test_requested_model_wins_over_task_route():
+    """显式 model 优先于 task_type/task_tags。"""
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        requested_model="cheap-a", task_type="code", task_type_routes=_TASK_TYPES,
+    )
+    assert [c.model_name for c in cands] == ["cheap-a"]
+
+
+async def test_task_chain_composes_with_budget_filter():
+    """任务链顺序保留，同时仍受预算等硬约束过滤（贵候选被剔除后保留链内便宜候选）。"""
+    router = Router(CircuitBreakerManager())
+    cands = await router.route(
+        None, _models(), _providers(),
+        task_type="code", task_type_routes=_TASK_TYPES,
+        budget_usd=0.003, spent_usd=0.0,
+    )
+    assert [c.model_name for c in cands] == ["cheap-a"]

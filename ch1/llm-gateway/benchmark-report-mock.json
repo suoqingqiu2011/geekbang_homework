@@ -1,0 +1,42 @@
+{
+  "environment": {
+    "generated_at": "2026-12-21T04:33:52.570007+00:00",
+    "python": "3.14.7",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "cpu_count": 24,
+    "git_commit": "b14b1399",
+    "gateway_mode": "mock",
+    "gateway_url": "http://127.0.0.1:57055",
+    "gateway_workers": 1,
+    "mock_upstream_delay_ms": 0.0
+  },
+  "config": {
+    "url": "http://127.0.0.1:57055",
+    "model": "bench-model",
+    "concurrency": 200,
+    "duration_s": 60.0,
+    "target_rate_qps": 100.0,
+    "timeout_s": 30.0,
+    "max_tokens": 32
+  },
+  "summary": {
+    "elapsed_s": 59.998,
+    "total_requests": 6000,
+    "success_requests": 6000,
+    "errors": 0,
+    "error_rate": 0.0,
+    "achieved_qps": 100.003,
+    "success_qps": 100.003
+  },
+  "latency_ms": {
+    "avg": 4.71,
+    "p50": 3.435,
+    "p95": 10.083,
+    "p99": 23.799,
+    "max": 102.981
+  },
+  "status_counts": {
+    "200": 6000
+  },
+  "errors_by_type": {}
+}

@@ -164,7 +164,10 @@ class AnthropicAdapter(BaseAdapter):
         )
         t0 = time.monotonic()
         try:
-            resp = await client.post(self._endpoint, json=body, headers=await self._headers(trace_id))
+            resp = await client.post(
+                self._endpoint, json=body, headers=await self._headers(trace_id),
+                timeout=self._request_timeout(),
+            )
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(f"Upstream timeout ({self.provider.name}): {exc}") from exc
         except httpx.HTTPError as exc:
@@ -227,7 +230,11 @@ class AnthropicAdapter(BaseAdapter):
         completed = False
 
         try:
-            async with client.stream("POST", self._endpoint, json=body, headers=await self._headers(trace_id)) as resp:
+            async with client.stream(
+                "POST", self._endpoint, json=body,
+                headers=await self._headers(trace_id),
+                timeout=self._request_timeout(),
+            ) as resp:
                 await self._raise_for_status(resp)
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):

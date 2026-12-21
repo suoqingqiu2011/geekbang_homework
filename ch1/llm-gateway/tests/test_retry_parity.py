@@ -183,6 +183,56 @@ def test_decide_generic_exception_normalized_and_retryable():
 
 
 # ─────────────────────────────────────────────────────────────
+# 上游错误对外状态映射：5xx → 502；400/429 保留原状态
+# ─────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_decide_upstream_5xx_normalized_to_502(status):
+    mgr = _mgr()
+    d = _decide(
+        mgr, UpstreamError(f"Upstream error {status} (p): body", http_status=status),
+        attempt=1,
+    )
+    assert d.action is FailureAction.RETRY
+    assert d.error.http_status == 502
+    assert d.error.code == "upstream_error"
+    # 原始上游状态保留在 message 中，便于排障
+    assert str(status) in d.error.message
+
+
+def test_decide_stream_started_5xx_abort_still_normalized_502():
+    mgr = _mgr()
+    d = _decide(
+        mgr, UpstreamError("Upstream error 503 (p): body", http_status=503),
+        attempt=1, stream_started=True,
+    )
+    assert d.action is FailureAction.ABORT_STREAM
+    assert d.error.http_status == 502
+    assert d.error.code == "upstream_error"
+
+
+def test_decide_upstream_400_keeps_status_for_rf_degrade():
+    mgr = _mgr(max_attempts=1)
+    d = _decide(
+        mgr, UpstreamError("Upstream error 400 (p): bad rf", http_status=400),
+        attempt=1, rf_available=True, rf_degraded=False,
+    )
+    assert d.action is FailureAction.DEGRADE_RF
+    assert d.error.http_status == 400
+
+
+def test_decide_upstream_429_keeps_status_and_retry_after():
+    mgr = _mgr()
+    d = _decide(
+        mgr, UpstreamError("Upstream rate limited", http_status=429, retry_after=2.0),
+        attempt=1,
+    )
+    assert d.action is FailureAction.RETRY
+    assert d.error.http_status == 429
+    assert d.error.code == "upstream_error"
+    assert d.error.retry_after == 2.0
+
+
+# ─────────────────────────────────────────────────────────────
 # execute / stream parity：候选失败 → fallback 成功
 # ─────────────────────────────────────────────────────────────
 async def test_execute_and_stream_share_fallback_state_machine(gateway):

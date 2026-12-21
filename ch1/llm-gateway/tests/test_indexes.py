@@ -11,6 +11,7 @@ _EXPECTED = {
     "idx_traces_provider_model",
     "idx_error_provider_created",
     "idx_error_provider_model_created",
+    "idx_usage_project_created_cost",
 }
 
 

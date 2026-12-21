@@ -23,6 +23,9 @@ logger = logging.getLogger("llm-gateway.config")
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "gateway.yaml"
 
+# 预算统计周期合法取值：all（历史累计，默认）/ day / week（周一起）/ month
+BUDGET_PERIODS = ("all", "day", "week", "month")
+
 
 @dataclass
 class ProviderConfig:
@@ -37,7 +40,9 @@ class ProviderConfig:
     cost_completion_per_million_tokens: Optional[float] = None
     thinking_capability: float = 0.5
     capacity: int = 10
-    timeout: float = 60.0
+    # 上游读取超时（秒）；None 表示继承 http_pool.read_timeout。
+    # 显式配置时覆盖池级读取超时（连接/写入/池等待仍沿用池级配置）。
+    timeout: Optional[float] = None
     model_aliases: dict[str, str] = field(default_factory=dict)
     # 原生结构化输出能力：json_schema | json_object | none
     #（none 表示不支持 response_format，由适配器用提示约束兜底，如 Anthropic）
@@ -76,6 +81,12 @@ class ProviderConfig:
             return True
         return bool(self.resolve_api_key())
 
+    def resolve_read_timeout(self, default: float) -> float:
+        """生效的上游读取超时：provider 显式配置优先，否则回退到池级默认值。"""
+        if self.timeout is not None and self.timeout > 0:
+            return float(self.timeout)
+        return float(default)
+
 
 @dataclass
 class RateLimitConfig:
@@ -108,12 +119,15 @@ class KeyBinding:
 
     绑定后网关不再信任客户端自述的 user/project/budget_usd：
     - user/project 由服务端覆盖，避免换 project 重置预算、轮换限流桶；
-    - budget_usd > 0 时作为该 Key 的硬性单请求上限，客户端只能收紧不能放开。
+    - budget_usd > 0 时作为该 Key 的硬性单请求上限，客户端只能收紧不能放开；
+    - budget_period 为预算统计周期（all/day/week/month），绑定配置了 budget_usd
+      时强制以服务端周期为准，客户端不能用不同周期绕开配额窗口。
     """
 
     user: str = "anonymous"
     project: str = "default"
     budget_usd: float = 0.0
+    budget_period: str = "all"
 
 
 @dataclass
@@ -123,6 +137,30 @@ class ModelEntry:
     routing_weight: float = 1.0
     # 0 = 不限制（默认关闭，行为与改造前完全一致）
     context_window: int = 0
+
+
+def _parse_task_routes(raw: Any) -> dict[str, list[str]]:
+    """解析任务路由表：{任务名: [模型名, ...]}（也接受单个模型名字符串）。
+
+    非列表/空值条目忽略，避免一处笔误让整次配置加载失败。
+    """
+    routes: dict[str, list[str]] = {}
+    if not isinstance(raw, dict):
+        return routes
+    for key, value in raw.items():
+        name = str(key).strip()
+        if not name:
+            continue
+        if isinstance(value, str):
+            chain = [value.strip()]
+        elif isinstance(value, (list, tuple)):
+            chain = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            continue
+        chain = [m for m in chain if m]
+        if chain:
+            routes[name] = chain
+    return routes
 
 
 @dataclass
@@ -148,6 +186,9 @@ class AppConfig:
     key_bindings: dict[str, KeyBinding] = field(default_factory=dict)
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     available_models: list[ModelEntry] = field(default_factory=list)
+    # 任务类型 / 任务标签 → 有序候选链（模型名列表，route 时按链内顺序优先）
+    task_type_routes: dict[str, list[str]] = field(default_factory=dict)
+    task_tag_routes: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def loaded(self) -> bool:
@@ -299,10 +340,18 @@ class ConfigurationManager:
                 if not key:
                     continue
                 cfg.api_keys.append(key)
+                raw_period = _get(item, "budget_period", "all")
+                period = str(raw_period).strip().lower()
+                if period not in BUDGET_PERIODS:
+                    raise ValueError(
+                        "api_keys budget_period must be one of "
+                        f"{'/'.join(BUDGET_PERIODS)}: got {raw_period!r}"
+                    )
                 cfg.key_bindings[key] = KeyBinding(
                     user=str(_get(item, "user", "anonymous")),
                     project=str(_get(item, "project", "default")),
                     budget_usd=float(_get(item, "budget_usd", 0.0)),
+                    budget_period=period,
                 )
                 continue
             key = str(item)
@@ -322,7 +371,7 @@ class ConfigurationManager:
                 cost_completion_per_million_tokens=_opt_float(p, "cost_completion_per_million_tokens"),
                 thinking_capability=float(_get(p, "thinking_capability", 0.5)),
                 capacity=int(_get(p, "capacity", 10)),
-                timeout=float(_get(p, "timeout", 60.0)),
+                timeout=_opt_float(p, "timeout"),
                 model_aliases={str(k): str(v) for k, v in (_get(p, "model_aliases", {}) or {}).items()},
                 structured_output=str(_get(p, "structured_output", "json_object")),
                 stream_usage=bool(_get(p, "stream_usage", True)),
@@ -341,17 +390,6 @@ class ConfigurationManager:
                     name,
                     provider_cfg.cost_per_million_tokens,
                 )
-            # timeout 字段目前未接线：上游超时统一由 http_pool.read_timeout 控制。
-            # 显式配置且与生效值不一致时提示，避免"改了却没生效"。
-            explicit_timeout = _opt_float(p, "timeout")
-            if explicit_timeout is not None and abs(explicit_timeout - cfg.http_pool.read_timeout) > 1e-9:
-                logger.warning(
-                    "Provider '%s' 的 timeout=%.3fs 不会生效：上游超时统一由 "
-                    "http_pool.read_timeout=%.3fs 控制（env GATEWAY_POOL_READ_TO）",
-                    name,
-                    explicit_timeout,
-                    cfg.http_pool.read_timeout,
-                )
             cfg.providers[name] = provider_cfg
 
         # available_models
@@ -366,6 +404,26 @@ class ConfigurationManager:
                         context_window=int(_get(m, "context_window", 0) or 0),
                     )
                 )
+
+        # task_routing：任务类型/任务标签 → 有序候选链
+        tr = raw.get("task_routing", {}) or {}
+        if isinstance(tr, dict):
+            cfg.task_type_routes = _parse_task_routes(tr.get("types"))
+            cfg.task_tag_routes = _parse_task_routes(tr.get("tags"))
+        # 严格校验：链内模型必须已在 available_models 中声明，否则拒绝整份配置
+        # （热更新失败时 reload 保留旧配置，不会半量生效；首次加载失败则启动报错）。
+        known_models = {m.name for m in cfg.available_models}
+        unknown_refs: list[str] = []
+        for kind, routes in (("types", cfg.task_type_routes), ("tags", cfg.task_tag_routes)):
+            for key, chain in routes.items():
+                missing = [m for m in chain if m not in known_models]
+                if missing:
+                    unknown_refs.append(f"{kind}.{key}: {', '.join(missing)}")
+        if unknown_refs:
+            raise ValueError(
+                "task_routing references unknown models (not declared in available_models): "
+                + "; ".join(unknown_refs)
+            )
 
         if not cfg.providers:
             raise ValueError("No providers defined in config")

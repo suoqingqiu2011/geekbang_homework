@@ -134,7 +134,7 @@ Client / Agent SDK（≥10 个下游客户端）
 - **行为**：未携带 / 非法 / 过期 Key 返回 `401`；无权限访问特定模型返回 `403`。
 - **性能**：密钥校验命中缓存（TTL 缓存），避免每次请求访问数据库。
 - **密钥比较**：请求 Key 与配置 Key 统一按 UTF-8 字节做常量时间比较（`hmac.compare_digest`）。携带非 ASCII 或其他非法字节序列的 Key 一律按"不匹配"处理并返回 `401`，不会因比较器类型错误降级为 `500`。
-- **主体绑定（硬配额）**：`api_keys` 支持两种写法——纯字符串（向后兼容，不绑主体）或 `{key, user, project, budget_usd}` 对象。对象写法下，网关以服务端 `user/project` 覆盖请求体同名字段；`budget_usd > 0` 作为该 Key 的**硬性单请求预算上限**，客户端请求值只能收紧（取两者中更严者），填 `0` 不能再表示"不限制"。环境变量注入的 Key 不携带绑定信息。
+- **主体绑定（硬配额）**：`api_keys` 支持两种写法——纯字符串（向后兼容，不绑主体）或 `{key, user, project, budget_usd, budget_period}` 对象。对象写法下，网关以服务端 `user/project` 覆盖请求体同名字段；`budget_usd > 0` 作为该 Key 的**硬性单请求预算上限**，客户端请求值只能收紧（取两者中更严者），填 `0` 不能再表示"不限制"；配置了 `budget_usd` 时，预算统计周期强制以服务端 `budget_period` 为准（缺省 `all`），客户端传 `budget_period` 不生效。`budget_period` 取 `all`（历史累计）/ `day` / `week`（周一起）/ `month`，按网关本地时区自然日/周/月切分；非法值导致配置加载失败（热更新保留旧配置，首次加载失败拒绝启动）。环境变量注入的 Key 不携带绑定信息。
 
 ### 4.2 RateLimiter（限流）
 
@@ -165,7 +165,7 @@ Client / Agent SDK（≥10 个下游客户端）
 
 - **主策略**：优先选择**成本 + 延迟最低**的可用模型；在能力要求高时（thinking 评判标准）提升"问题解决能力"权重，支持 AI 动态选择。
 - **辅助策略**：Priority（优先级）/ Weighted Round-Robin（加权轮询）。
-- **约束条件**：预算检查（Budget Exhausted 则拦截）、熔断器状态（OPEN 的 provider 不入选）、模型别名解析。
+- **约束条件**：预算检查（按当前预算周期累计花费 + 预估最大成本判定，Budget Exhausted 则拦截）、熔断器状态（OPEN 的 provider 不入选）、模型别名解析。
 - **Fallback / Failover**：主选失败时按降级链自动切换备选模型/供应商。
 
 ### 4.7 Retry + Fallback + CircuitBreaker（重试与容错）
@@ -198,8 +198,10 @@ Client / Agent SDK（≥10 个下游客户端）
 ### 4.11 Usage / Metrics Store（用量与指标存储）
 
 - **存储**：SQLite（异步 + WAL + `INSERT OR IGNORE` 幂等）。
-- **指标**：QPS、Latency、Token 用量、TTFT、成本、重试次数、fallback 次数、错误率、错误信息。
+- **指标**：QPS、Latency、Token 用量、TTFT、成本、重试次数、fallback 次数、错误率、错误信息；`/metrics` 保留既有 `llm_gateway_request_duration_seconds` summary，并新增独立名称 histogram `llm_gateway_request_latency_seconds` 供 Prometheus P95（每进程视角）。
+- **运营结果指标**：`query_outcomes` / `GET /v1/admin/outcomes` / `cli outcomes` 只读聚合 period、traffic（avg_qps/日调用）、fallback、latency（P50/P95/P99 + stream TTFT P95）、cost 与 provider/model breakdown；CLI 支持 `--snapshot/--compare` 基线快照与 A% 降本对比（不新增表、不改变既有写入/计费口径）。
 - **追踪**：Trace 记录（trace_id、时间戳、请求快照、Schema 快照、预算、用户/项目、端点、客户端 IP、运行时指标）。
+- **请求内阶段 span（轻量观测旁路）**：`traces.payload.runtime.spans` 记录请求内各阶段（鉴权/限流/注入检测/模板/预算查询/路由/上游尝试/退避/结构校验/用量落库）的 `span_id`、`parent_span_id`、相对起点 `start_ms`、`duration_ms`、`status` 与少量标量属性；不记录 prompt/response 原文与密钥，不新增表、不改变 traces 单行终态模型，不参与计费、错误率统计与路由/重试/熔断决策。
 - **计费**：按 `billing_id` 唯一约束保证"恰好一次"计费。
 - **保留**：日志/指标保留周期以年为单位。
 - **查询**：通过 CLI 工具提供指标查询与报表能力（M5）。
@@ -228,6 +230,8 @@ Client / Agent SDK（≥10 个下游客户端）
 | `/v1/models` | GET | 可用模型列表（供客户端发现能力） |
 | `/v1/batches`（预留） | POST | 批量调用（扩展预留） |
 
+管理只读端点（Bearer）：`/v1/admin/summary`、`/v1/admin/traces`、`/v1/admin/daily`、`/v1/admin/outcomes`；健康与指标：`/healthz`、`/readyz`、`/metrics`。
+
 ### 5.2 请求体（`/v1/chat/completions`）
 
 ```json
@@ -244,8 +248,9 @@ Client / Agent SDK（≥10 个下游客户端）
 ```
 
 - `response_format` 缺省时无强约束；提供时按 JSON Schema 校验/修复。
-- 网关扩展字段：`budget_usd`（额度预算）、`trace_id`（可选，缺省自动生成）。
+- 网关扩展字段：`budget_usd`（额度预算）、`budget_period`（预算周期，`all`/`day`/`week`/`month`，默认 `all`）、`trace_id`（可选，缺省自动生成）。
 - `budget_usd` 语义：`0` 表示"客户端不额外设限"；若所属 API Key 配置了硬配额，实际生效预算 = `min(Key 硬配额, budget_usd)`（忽略其中的 0）。绑定 Key 的 `user` / `project` 以服务端配置为准，请求体同名字段被覆盖。
+- `budget_period` 语义：预算累计窗口，按网关本地时区自然日、自然周（周一起）、自然月切分；`all` 为历史累计（默认，保持向后兼容）。窗口在每次请求时按当前时间实时计算，无需定时重置。绑定 Key 配置了 `budget_usd` 时周期强制以服务端为准，客户端只能收紧金额。
 - 入参边界：单条消息 ≤ 100,000 字符、消息合计 ≤ 512,000 字符、消息条数 ≤ 64、单条 `stop` ≤ 256 字符且最多 4 条；`template_vars` 序列化后 ≤ 64KB 且节点数 ≤ 500、深度 ≤ 10；JSON Schema 节点数 ≤ 1,000、深度 ≤ 20。超限统一返回 `400 invalid_request`。
 
 ### 5.3 响应体（非流式）
@@ -305,7 +310,7 @@ Client / Agent SDK（≥10 个下游客户端）
   → 1. AuthCheck：校验 Bearer Key（缓存命中优先）→ 401/403 拦截
   → 2. RateLimiter：per-model → per-endpoint → per-project → per-user 逐级消耗令牌 → 429 拦截
   → 3. Pydantic Validation：请求体校验 → 400 拦截
-  → 4. 生成 Trace：trace_id、时间戳、请求快照、Schema 快照、budget 快照固化
+  → 4. 生成 Trace：trace_id、时间戳、请求快照、Schema 快照、budget 与预算周期快照固化
   → 5. PromptRenderer：模板渲染，缺失变量检测 → 400 拦截
   → 6. Router：按 成本/延迟/thinking 权重选主选模型；检查熔断状态与预算 → 不可用则走 fallback 链
   → 7. 调用上游（Adapter + SharedHttpClientPool），含超时控制
@@ -351,6 +356,8 @@ Client / Agent SDK（≥10 个下游客户端）
 | 追踪指标 | QPS、Latency、Token、TTFT、成本、重试、fallback、错误率、错误信息 | 全量记录 |
 | 日志保留 | 以年为单位 | SQLite + 归档 |
 | 单请求开销 | ≤ 50ms（P99） | 鉴权/限流/路由/校验合计，命中缓存前提 |
+
+> 容量与 P95 证据：手动运行 `scripts/benchmark.py`（`--mock` 自包含或外部网关），输出 QPS/并发/P95 JSON 报告；不进入主请求路径或默认 pytest。
 
 ---
 
@@ -440,7 +447,7 @@ Client / Agent SDK（≥10 个下游客户端）
 14. **密钥管理**：Kimi / DeepSeek 密钥内置供测试，其余供应商密钥通过动态配置下发（H4）。
 15. **Docker**：提供 Gateway 镜像构建（H3，详见部署说明）；具体是否启用由后续评审决定。
 16. **监控预留**：不集成 Prometheus/Grafana，但指标存储层预留导出接口与配置位（M1）。
-17. **追踪系统**：不集成 Jaeger/Tempo，追踪逻辑仅限网关内 Trace 记录（M3）。
+17. **追踪系统**：不集成 Jaeger/Tempo，追踪逻辑仅限网关内 Trace 记录（M3）；已提供请求内轻量阶段 span（`traces.payload.runtime.spans`），不做跨服务 OTel 导出。
 18. **CLI 工具**：提供指标查询、trace 查询、报表导出等命令（M5）。
 19. **模板与 Schema 安全**：模板渲染固定使用 Jinja2 沙箱环境；客户端 JSON Schema 仅允许本地 `$ref`，校验器以空引用注册表实例化，二者均在调用上游前完成拦截。
 

@@ -53,20 +53,27 @@ class SharedHttpClientPool:
             self._url_clients.clear()
             logger.info("HTTP Client Pool closed")
 
+    def timeout_for(self, read_timeout: Optional[float] = None) -> httpx.Timeout:
+        """构造单请求超时：read 可由 provider 覆盖，其余沿用池级配置。
+
+        httpx 的 Timeout 在客户端创建时固化，但每次请求可传 timeout 覆盖；
+        因此 provider 级超时无需重建连接池即可生效。
+        """
+        return httpx.Timeout(
+            connect=self.connect_timeout,
+            read=self.read_timeout if read_timeout is None else read_timeout,
+            write=self.connect_timeout,
+            pool=self.connect_timeout,
+        )
+
     def _build_client(self) -> httpx.AsyncClient:
         limits = httpx.Limits(
             max_connections=self.max_connections,
             max_keepalive_connections=self.max_keepalive,
         )
-        timeout = httpx.Timeout(
-            connect=self.connect_timeout,
-            read=self.read_timeout,
-            write=self.connect_timeout,
-            pool=self.connect_timeout,
-        )
         # trust_env=False：网关对上游应为直连，不走系统/环境代理。
         # 否则 Windows 系统代理会把本地 127.0.0.1 的上游请求转发出去返回 502。
-        return httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False)
+        return httpx.AsyncClient(timeout=self.timeout_for(), limits=limits, trust_env=False)
 
     async def get_client(self, base_url: str) -> httpx.AsyncClient:
         """获取（或创建）base_url 对应的共享客户端。"""

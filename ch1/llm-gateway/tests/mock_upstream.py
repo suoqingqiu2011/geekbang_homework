@@ -5,6 +5,8 @@ mock_upstream — 模拟各供应商上游服务（M2：E2E 全 mock，不依赖
   err500 / errauth / timeout → 对应错误
   broken                     → 流式首 chunk 后断连
   badjson                    → 非流式返回非法 JSON
+  badnan                     → 非流式返回含非标准常量 NaN 的 JSON（验证严格 JSON 拒绝）
+  jsonprefix                 → 非流式返回夹带前后缀说明文本的合法 JSON（验证校验修复后回写）
   nousage                    → OpenAI 兼容返回不带 usage 的响应（验证估算/完整标记）
   claude-nousage             → Anthropic 返回不带 usage 的响应
   claude-*                   → Anthropic /v1/messages 格式
@@ -44,6 +46,15 @@ def take_anthropic_requests() -> list[dict[str, Any]]:
 
 def _json_content() -> str:
     return json.dumps({"intent": "greeting", "items": ["a", "b"]}, ensure_ascii=False)
+
+
+def _prefixed_json_content() -> str:
+    """模拟模型在 JSON 前后夹带说明文本，供平衡块提取修复后回写校验。"""
+    return (
+        "Sure! Here is your answer:\n"
+        + _json_content()
+        + "\nHope that helps!"
+    )
 
 
 def _chat_payload(model: str) -> dict[str, Any]:
@@ -168,8 +179,15 @@ def build_mock_app() -> FastAPI:
             # 无 usage：验证估算/完整标记
             if model == "nousage":
                 payload.pop("usage", None)
+            # jsonprefix：返回夹带前后缀文本的合法 JSON（验证修复回写）
+            if model == "badnan":
+                payload["choices"][0]["message"]["content"] = (
+                    '{"intent": "greeting", "score": NaN}'
+                )
+            elif model == "jsonprefix":
+                payload["choices"][0]["message"]["content"] = _prefixed_json_content()
             # response_format 时返回 JSON 内容
-            if body.get("response_format") and model != "badjson":
+            elif body.get("response_format") and model != "badjson":
                 payload["choices"][0]["message"]["content"] = _json_content()
             return payload
 

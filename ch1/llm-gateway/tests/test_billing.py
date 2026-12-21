@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 
 import pytest
 
-from app.storage.metrics_store import MetricsStore
+from app.storage.metrics_store import MetricsStore, budget_period_start
 
 
 async def test_record_usage_idempotent(tmp_path):
@@ -169,8 +170,72 @@ async def test_spent_query_uses_covering_index(tmp_path):
             ("p",),
         )
         plan = " ".join(str(row["detail"]) for row in await cursor.fetchall())
-        assert "idx_usage_project_cost" in plan  # 索引已建且被选中
+        # 旧索引与新周期覆盖索引均可满足该查询（新索引含 project_id + cost_usd 同样覆盖）
+        assert (
+            "idx_usage_project_cost" in plan
+            or "idx_usage_project_created_cost" in plan
+        )
+        assert "USING COVERING INDEX" in plan  # 覆盖索引搜索
         assert "SCAN usage_metrics" not in plan  # 未退化为全表扫描
+    finally:
+        await store.close()
+
+
+# ─────────────────────────────────────────────────────────────
+# 预算周期：本地时区自然日/周（周一起）/月窗口
+# ─────────────────────────────────────────────────────────────
+def test_budget_period_start_local_boundaries():
+    now = datetime(2026, 12, 17, 15, 30, 0).timestamp()  # 周四
+    assert budget_period_start("all", now) == 0.0
+    assert budget_period_start("day", now) == datetime(2026, 12, 17).timestamp()
+    assert budget_period_start("week", now) == datetime(2026, 12, 14).timestamp()  # 周一
+    assert budget_period_start("month", now) == datetime(2026, 12, 1).timestamp()
+    with pytest.raises(ValueError):
+        budget_period_start("year", now)
+
+
+async def test_query_spent_usd_since_filters_by_window(tmp_path):
+    store = MetricsStore(str(tmp_path / "window.db"))
+    await store.initialize()
+    try:
+        await store.record_usage(
+            billing_id="new", trace_id="t-new", provider="p", model="m",
+            prompt_tokens=1, completion_tokens=1, latency_ms=1.0,
+            cost_usd=0.02, project_id="proj",
+        )
+        await store.record_usage(
+            billing_id="old", trace_id="t-old", provider="p", model="m",
+            prompt_tokens=1, completion_tokens=1, latency_ms=1.0,
+            cost_usd=0.03, project_id="proj",
+        )
+        old_ts = time.time() - 10 * 86400
+        db = store._require_db()  # noqa: SLF001
+        await db.execute(
+            "UPDATE usage_metrics SET created_at = ? WHERE billing_id = 'old'", (old_ts,)
+        )
+        await db.commit()
+
+        assert await store.query_spent_usd("proj") == pytest.approx(0.05)  # all
+        assert await store.query_spent_usd("proj", since=0.0) == pytest.approx(0.05)
+        assert await store.query_spent_usd("proj", since=old_ts) == pytest.approx(0.05)  # >= 边界
+        assert await store.query_spent_usd("proj", since=old_ts + 1) == pytest.approx(0.02)
+        assert await store.query_spent_usd("proj", since=time.time() - 3600) == pytest.approx(0.02)
+    finally:
+        await store.close()
+
+
+async def test_spent_period_query_uses_covering_index(tmp_path):
+    store = MetricsStore(str(tmp_path / "idx_window.db"))
+    await store.initialize()
+    try:
+        cursor = await store._require_db().execute(  # noqa: SLF001
+            "EXPLAIN QUERY PLAN SELECT COALESCE(SUM(cost_usd), 0.0) "
+            "FROM usage_metrics WHERE project_id = ? AND created_at >= ?",
+            ("p", 0.0),
+        )
+        plan = " ".join(str(row["detail"]) for row in await cursor.fetchall())
+        assert "idx_usage_project_created_cost" in plan
+        assert "SCAN usage_metrics" not in plan
     finally:
         await store.close()
 

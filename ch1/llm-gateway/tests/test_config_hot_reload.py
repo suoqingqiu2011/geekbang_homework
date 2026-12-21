@@ -112,7 +112,7 @@ async def test_api_keys_env_override(tmp_path, monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────
-# ★ providers.*.timeout 未接线：与生效的 http_pool.read_timeout 不一致时必须提示
+# ★ providers.*.timeout 已接线：显式配置覆盖池级读取超时
 # ─────────────────────────────────────────────────────────────
 def _write_with_timeout(path, provider_timeout, pool_read_timeout=60.0):
     path.write_text(
@@ -138,36 +138,172 @@ def _write_with_timeout(path, provider_timeout, pool_read_timeout=60.0):
     )
 
 
-async def test_provider_timeout_mismatch_warns(tmp_path, caplog):
-    """providers.timeout 与 http_pool.read_timeout 不一致 → warning，且取值不被篡改。"""
+async def test_provider_timeout_is_parsed_and_effective(tmp_path, caplog):
+    """provider.timeout 原样解析，且不再产生"不会生效"告警。"""
     p = tmp_path / "c.yaml"
     _write_with_timeout(p, provider_timeout=0.001, pool_read_timeout=60.0)
     cm = ConfigurationManager(config_path=str(p))
     with caplog.at_level("WARNING"):
         assert await cm.reload()
 
-    assert any(
-        "不会生效" in r.message and "p1" in r.message for r in caplog.records
-    ), caplog.text
-    # 仅提示，不改任何运行时行为
-    assert cm.config.providers["p1"].timeout == 0.001
+    provider = cm.config.providers["p1"]
+    assert provider.timeout == 0.001
+    assert provider.resolve_read_timeout(cm.config.http_pool.read_timeout) == 0.001
     assert cm.config.http_pool.read_timeout == 60.0
+    assert not any("不会生效" in r.message for r in caplog.records), caplog.text
 
 
-async def test_provider_timeout_consistent_or_absent_does_not_warn(tmp_path, caplog):
-    """与生效值一致、或根本没配 timeout 时不应产生噪声。"""
+async def test_provider_timeout_absent_falls_back_to_pool(tmp_path):
+    """未配置 timeout 时继承 http_pool.read_timeout。"""
     p = tmp_path / "c.yaml"
-    _write_with_timeout(p, provider_timeout=60.0, pool_read_timeout=60.0)
-    cm = ConfigurationManager(config_path=str(p))
-    with caplog.at_level("WARNING"):
-        assert await cm.reload()
-    assert not any("不会生效" in r.message for r in caplog.records)
-
-    # 缺省（不写 timeout 字段）
     _write(p)
-    with caplog.at_level("WARNING"):
-        assert await cm.reload()
-    assert not any("不会生效" in r.message for r in caplog.records)
+    cm = ConfigurationManager(config_path=str(p))
+    assert await cm.reload()
+
+    provider = cm.config.providers["p1"]
+    assert provider.timeout is None
+    assert provider.resolve_read_timeout(cm.config.http_pool.read_timeout) == 60.0
+
+
+def _write_task_config(path, *, types=None, tags=None):
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "p1": {"api_base_url": "http://p1/v1", "cost_per_million_tokens": 1.0},
+                },
+                "available_models": [
+                    {"name": "m1", "provider": "p1"},
+                    {"name": "m2", "provider": "p1"},
+                ],
+                "task_routing": {"types": types or {}, "tags": tags or {}},
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+
+async def test_task_routing_parsed_with_valid_models(tmp_path):
+    """task_routing 解析为任务类型/标签 → 有序链；字符串写法等价单元素链，非法条目忽略。"""
+    p = tmp_path / "c.yaml"
+    _write_task_config(
+        p,
+        types={"code": ["m2", "m1"], "solo": "m1", "empty": [], "bad": 123},
+        tags={"fast": ["m1"], "bad": None},
+    )
+    cm = ConfigurationManager(config_path=str(p))
+    assert await cm.reload()
+
+    assert cm.config.task_type_routes == {"code": ["m2", "m1"], "solo": ["m1"]}
+    assert cm.config.task_tag_routes == {"fast": ["m1"]}
+
+
+async def test_task_routing_unknown_model_rejected_and_old_config_kept(tmp_path, caplog):
+    """引用未在 available_models 声明的模型 → 热更新失败并完整保留旧配置。"""
+    p = tmp_path / "c.yaml"
+    _write_task_config(p, types={"code": ["m1"]}, tags={"fast": ["m2"]})
+    cm = ConfigurationManager(config_path=str(p))
+    assert await cm.reload()
+    v1 = cm.version
+
+    _write_task_config(
+        p,
+        types={"code": ["m1", "ghost"]},
+        tags={"fast": ["m2", "phantom"]},
+    )
+    with caplog.at_level("ERROR"):
+        ok = await cm.reload()
+
+    assert ok is False
+    assert cm.version == v1
+    assert cm.config.task_type_routes == {"code": ["m1"]}  # 旧配置保留
+    assert cm.config.task_tag_routes == {"fast": ["m2"]}
+    text = caplog.text
+    assert "ghost" in text and "phantom" in text
+    assert "types.code" in text and "tags.fast" in text
+
+
+async def test_task_routing_unknown_model_blocks_first_load(tmp_path):
+    """首次加载即引用未知模型 → 配置未加载（启动阶段据此拒绝启动）。"""
+    p = tmp_path / "c.yaml"
+    _write_task_config(p, tags={"fast": ["ghost"]})
+    cm = ConfigurationManager(config_path=str(p))
+    assert await cm.reload() is False
+    assert cm.config.loaded is False
+
+
+def _write_binding_config(path, *, budget_usd=1.0, budget_period=None):
+    item = {"key": "k-bound", "user": "u1", "project": "p1", "budget_usd": budget_usd}
+    if budget_period is not None:
+        item["budget_period"] = budget_period
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "p1": {"api_base_url": "http://p1/v1", "cost_per_million_tokens": 1.0},
+                },
+                "api_keys": [item],
+                "available_models": [{"name": "m1", "provider": "p1"}],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+
+async def test_key_binding_budget_period_parsed(tmp_path):
+    """绑定 Key 的 budget_period 解析并归一化小写；缺省/None → all。"""
+    p = tmp_path / "c.yaml"
+    _write_binding_config(p, budget_period="Week")
+    cm = ConfigurationManager(config_path=str(p))
+    assert await cm.reload()
+    binding = cm.get_key_binding("k-bound")
+    assert binding is not None
+    assert binding.budget_usd == 1.0
+    assert binding.budget_period == "week"
+
+    _write_binding_config(p, budget_period=None)
+    assert await cm.reload()
+    assert cm.get_key_binding("k-bound").budget_period == "all"
+
+
+async def test_key_binding_invalid_budget_period_rejected_and_old_kept(tmp_path, caplog):
+    """非法 budget_period → 热更新失败并完整保留旧配置。"""
+    p = tmp_path / "c.yaml"
+    _write_binding_config(p, budget_period="day")
+    cm = ConfigurationManager(config_path=str(p))
+    assert await cm.reload()
+    v1 = cm.version
+
+    _write_binding_config(p, budget_period="year")
+    with caplog.at_level("ERROR"):
+        ok = await cm.reload()
+
+    assert ok is False
+    assert cm.version == v1
+    assert cm.get_key_binding("k-bound").budget_period == "day"
+    assert "budget_period" in caplog.text
+
+
+async def test_key_binding_invalid_budget_period_blocks_first_load(tmp_path):
+    p = tmp_path / "c.yaml"
+    _write_binding_config(p, budget_period="quarter")
+    cm = ConfigurationManager(config_path=str(p))
+    assert await cm.reload() is False
+    assert cm.config.loaded is False
+
+
+def test_pool_timeout_for_overrides_read_only():
+    """provider 覆盖只作用于 read，connect/write/pool 仍用池级配置。"""
+    pool = SharedHttpClientPool(
+        max_connections=10, max_keepalive=3, connect_timeout=5.0, read_timeout=60.0
+    )
+    timeout = pool.timeout_for(1.5)
+    assert timeout.read == 1.5
+    assert timeout.connect == 5.0
+    assert timeout.write == 5.0
+    assert timeout.pool == 5.0
 
 
 # ─────────────────────────────────────────────────────────────

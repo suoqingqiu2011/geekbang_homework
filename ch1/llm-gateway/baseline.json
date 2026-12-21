@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-21T04:45:28.861845+00:00",
+  "days": 30,
+  "provider": null,
+  "model": null,
+  "outcomes": {
+    "period": {
+      "days": 30,
+      "requests": 661,
+      "errors": 0,
+      "total_requests": 661,
+      "error_rate": 0.0
+    },
+    "traffic": {
+      "avg_qps": 0.0002550154,
+      "daily_requests": [
+        {
+          "day": "2026-12-17",
+          "requests": 11,
+          "errors": 0,
+          "total_requests": 11,
+          "fallback_requests": 0,
+          "cost_usd": 0.0028093
+        },
+        {
+          "day": "2026-12-21",
+          "requests": 650,
+          "errors": 0,
+          "total_requests": 650,
+          "fallback_requests": 0,
+          "cost_usd": 0.012122
+        }
+      ]
+    },
+    "fallback": {
+      "fallback_requests": 0,
+      "fallback_rate": 0.0
+    },
+    "latency": {
+      "avg_latency_ms": 577.942,
+      "p50_latency_ms": 416.218,
+      "p95_latency_ms": 1374.928,
+      "p99_latency_ms": 1988.077,
+      "avg_ttft_ms": 243.53,
+      "p95_ttft_ms": 243.53
+    },
+    "cost": {
+      "total_cost_usd": 0.0149313,
+      "avg_cost_per_request_usd": 2.259e-05
+    },
+    "breakdown": [
+      {
+        "provider": "deepseek",
+        "model": "deepseek-chat",
+        "requests": 658,
+        "errors": 0,
+        "total_requests": 658,
+        "error_rate": 0.0,
+        "fallback_requests": 0,
+        "fallback_rate": 0.0,
+        "avg_latency_ms": 546.31,
+        "cost_usd": 0.0125985,
+        "avg_cost_per_request_usd": 1.915e-05
+      },
+      {
+        "provider": "qwen",
+        "model": "qwen-max",
+        "requests": 3,
+        "errors": 0,
+        "total_requests": 3,
+        "error_rate": 0.0,
+        "fallback_requests": 0,
+        "fallback_rate": 0.0,
+        "avg_latency_ms": 7515.88,
+        "cost_usd": 0.0023328,
+        "avg_cost_per_request_usd": 0.0007776
+      }
+    ]
+  }
+}

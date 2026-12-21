@@ -15,6 +15,7 @@ import logging
 import os
 import sqlite3
 import time
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 import aiosqlite
@@ -24,6 +25,30 @@ logger = logging.getLogger("llm-gateway.metrics-store")
 DEFAULT_DB_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "metrics.db"
 )
+
+
+def budget_period_start(period: str, now: Optional[float] = None) -> float:
+    """返回预算统计窗口起点的 Unix 时间戳（网关本地时区）。
+
+    - all: 0.0（不限起点，历史累计）
+    - day: 本地当日 00:00:00
+    - week: 本地本周一 00:00:00
+    - month: 本地本月 1 日 00:00:00
+    """
+    if period == "all":
+        return 0.0
+    current = datetime.fromtimestamp(time.time() if now is None else now)
+    if period == "day":
+        start = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif period == "week":
+        start = (current - timedelta(days=current.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+    elif period == "month":
+        start = current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    else:
+        raise ValueError(f"Unknown budget period: {period!r}")
+    return start.timestamp()
 
 _TABLES = """
 CREATE TABLE IF NOT EXISTS usage_metrics (
@@ -134,6 +159,11 @@ CREATE TABLE IF NOT EXISTS stream_attempt_failures (
     created_at    REAL NOT NULL
 );
 
+"""
+
+# 索引单独拆分：必须在旧库补列迁移（如 error_log.model）之后执行，
+# 否则旧库缺列时 CREATE INDEX 会在启动阶段直接报 no such column。
+_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_metrics (created_at);
 CREATE INDEX IF NOT EXISTS idx_usage_provider ON usage_metrics (provider);
 -- summary group_by=provider|model|provider_model 的覆盖索引
@@ -145,6 +175,9 @@ CREATE INDEX IF NOT EXISTS idx_usage_created_provider_model
 -- 预算查询（query_spent_usd 按 project_id 求和 cost_usd）覆盖索引：
 -- 避免每个带预算请求都对 usage_metrics 全表扫描。
 CREATE INDEX IF NOT EXISTS idx_usage_project_cost ON usage_metrics (project_id, cost_usd);
+-- 周期预算查询（query_spent_usd with since）：项目 + 时间范围 + cost 覆盖索引
+CREATE INDEX IF NOT EXISTS idx_usage_project_created_cost
+    ON usage_metrics (project_id, created_at, cost_usd);
 CREATE INDEX IF NOT EXISTS idx_traces_created ON traces (created_at);
 -- traces 按 provider/model 过滤 + 时间倒序
 CREATE INDEX IF NOT EXISTS idx_traces_provider_model ON traces (provider, model, created_at);
@@ -182,6 +215,7 @@ class MetricsStore:
         await self._migrate_usage_columns_if_needed()
         await self._migrate_daily_aggregates_if_needed()
         await self._migrate_error_log_if_needed()
+        await self._db.executescript(_INDEXES)
         await self._db.commit()
         logger.info("MetricsStore initialized: %s", self.db_path)
 
@@ -312,17 +346,27 @@ class MetricsStore:
         await db.commit()
 
     # ── 预算：按实际 token 用量核算累计花费 ────────────────────
-    async def query_spent_usd(self, project_id: str) -> float:
+    async def query_spent_usd(
+        self, project_id: str, *, since: Optional[float] = None
+    ) -> float:
         """查询某项目累计真实花费（用于预算路由的 spent_usd）。
 
-        估算行（estimated=1）落库时 cost_usd 已强制为 0，天然不计入累计；
-        因此累计值即"实际 token 用量对应的真实花费"。
+        since > 0 时只统计 created_at >= since 的记录（按预算周期窗口），
+        None / <= 0 统计全部历史。估算行（estimated=1）落库时 cost_usd 已强制为 0，
+        天然不计入累计；因此累计值即"实际 token 用量对应的真实花费"。
         """
         db = self._require_db()
-        cursor = await db.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0.0) AS spent FROM usage_metrics WHERE project_id = ?",
-            (project_id,),
-        )
+        if since is not None and since > 0:
+            cursor = await db.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS spent FROM usage_metrics "
+                "WHERE project_id = ? AND created_at >= ?",
+                (project_id, since),
+            )
+        else:
+            cursor = await db.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS spent FROM usage_metrics WHERE project_id = ?",
+                (project_id,),
+            )
         row = await cursor.fetchone()
         return float(row["spent"])
 
@@ -830,6 +874,307 @@ class MetricsStore:
             round(errors / total_requests, 6) if total_requests else 0.0
         )
         return summary
+
+    # ── 上线运营结果指标（只读聚合；不新增表、不改变既有写入/接口）──
+    async def _query_percentile_stats(
+        self,
+        where_sql: str,
+        params: list[Any],
+        *,
+        column: str,
+        percentiles: tuple[int, ...],
+    ) -> tuple[float, dict[int, Optional[float]]]:
+        """计算指定列的 AVG 与 nearest-rank 分位（如 P50/P95/P99）。
+
+        where_sql 为不含 WHERE 关键字的过滤条件；column 仅允许内部白名单列。
+        """
+        allowed = {"latency_ms": "latency_ms", "ttft_ms": "ttft_ms"}
+        col = allowed.get(column)
+        if col is None:
+            raise ValueError(f"Unsupported percentile column: {column}")
+        p_cols = ",\n                   ".join(
+            f"MAX(CASE WHEN rn = CAST((cnt * {int(p)} + 99) / 100 AS INTEGER) "
+            f"THEN {col} END) AS p{int(p)}"
+            for p in percentiles
+        )
+        sql = f"""
+            SELECT AVG({col}) AS avg_value,
+                   {p_cols}
+            FROM (
+                SELECT {col},
+                       ROW_NUMBER() OVER (ORDER BY {col}) AS rn,
+                       COUNT(*) OVER () AS cnt
+                FROM usage_metrics
+                WHERE {where_sql}
+            )
+        """
+        db = self._require_db()
+        cursor = await db.execute(sql, params)
+        row = await cursor.fetchone()
+        avg_value = float(row["avg_value"]) if row and row["avg_value"] is not None else 0.0
+        values: dict[int, Optional[float]] = {}
+        for p in percentiles:
+            raw = row[f"p{int(p)}"] if row is not None else None
+            values[int(p)] = round(float(raw), 3) if raw is not None else None
+        return round(avg_value, 3), values
+
+    @staticmethod
+    def _build_outcome_filter(
+        days: int,
+        provider: str | None,
+        model: str | None,
+    ) -> tuple[str, list[Any]]:
+        """校验窗口并构造 usage_metrics / error_log 共用的过滤条件与参数。"""
+        if days < 1 or days > 365:
+            raise ValueError("days must be between 1 and 365")
+        since = time.time() - days * 86400.0
+        clauses = ["created_at >= ?"]
+        params: list[Any] = [since]
+        if provider:
+            clauses.append("provider = ?")
+            params.append(provider)
+        if model:
+            clauses.append("model = ?")
+            params.append(model)
+        return " AND ".join(clauses), params
+
+    async def _query_outcome_totals(
+        self, where_sql: str, params: list[Any]
+    ) -> dict[str, Any]:
+        """查询成功请求/错误/fallback/成本总量指标。"""
+        db = self._require_db()
+        cursor = await db.execute(
+            f"""
+            SELECT COUNT(*) AS requests,
+                   COALESCE(SUM(CASE WHEN fallback_used = 1 THEN 1 ELSE 0 END), 0) AS fallback_requests,
+                   COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd
+            FROM usage_metrics
+            WHERE {where_sql}
+            """,
+            params,
+        )
+        urow = await cursor.fetchone()
+        requests = int(urow["requests"] or 0) if urow else 0
+        fallback_requests = int(urow["fallback_requests"] or 0) if urow else 0
+        total_cost_raw = float(urow["total_cost_usd"] or 0.0) if urow else 0.0
+
+        cursor = await db.execute(
+            f"SELECT COUNT(*) AS errors FROM error_log WHERE {where_sql}",
+            params,
+        )
+        erow = await cursor.fetchone()
+        errors = int(erow["errors"] or 0) if erow else 0
+        total_requests = requests + errors
+        return {
+            "requests": requests,
+            "errors": errors,
+            "total_requests": total_requests,
+            "error_rate": round(errors / total_requests, 6) if total_requests else 0.0,
+            "fallback_requests": fallback_requests,
+            "fallback_rate": round(fallback_requests / requests, 6) if requests else 0.0,
+            "total_cost_usd": round(total_cost_raw, 8),
+            "avg_cost_per_request_usd": (
+                round(total_cost_raw / requests, 8) if requests else 0.0
+            ),
+        }
+
+    async def _query_outcome_latency(
+        self, where_sql: str, params: list[Any]
+    ) -> dict[str, Optional[float]]:
+        """查询延迟 P50/P95/P99（成功样本）与流式 TTFT 均值/P95。"""
+        avg_latency_ms, latency_pct = await self._query_percentile_stats(
+            where_sql,
+            params,
+            column="latency_ms",
+            percentiles=(50, 95, 99),
+        )
+        avg_ttft_ms, ttft_pct = await self._query_percentile_stats(
+            f"{where_sql} AND stream = 1",
+            params,
+            column="ttft_ms",
+            percentiles=(95,),
+        )
+        return {
+            "avg_latency_ms": avg_latency_ms,
+            "p50_latency_ms": latency_pct.get(50),
+            "p95_latency_ms": latency_pct.get(95),
+            "p99_latency_ms": latency_pct.get(99),
+            "avg_ttft_ms": avg_ttft_ms,
+            "p95_ttft_ms": ttft_pct.get(95),
+        }
+
+    async def _query_outcome_daily(
+        self, where_sql: str, params: list[Any]
+    ) -> list[dict[str, Any]]:
+        """按本地自然日聚合成功请求、终态错误、fallback 与成本。"""
+        db = self._require_db()
+        cursor = await db.execute(
+            f"""
+            SELECT date(created_at, 'unixepoch', 'localtime') AS day,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(CASE WHEN fallback_used = 1 THEN 1 ELSE 0 END), 0) AS fallback_requests,
+                   COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+            FROM usage_metrics
+            WHERE {where_sql}
+            GROUP BY day
+            """,
+            params,
+        )
+        daily_map: dict[str, dict[str, Any]] = {}
+        for row in await cursor.fetchall():
+            day = str(row["day"] or "")
+            daily_map[day] = {
+                "day": day,
+                "requests": int(row["requests"] or 0),
+                "errors": 0,
+                "total_requests": 0,
+                "fallback_requests": int(row["fallback_requests"] or 0),
+                "cost_usd": round(float(row["cost_usd"] or 0.0), 8),
+            }
+        cursor = await db.execute(
+            f"""
+            SELECT date(created_at, 'unixepoch', 'localtime') AS day,
+                   COUNT(*) AS errors
+            FROM error_log
+            WHERE {where_sql}
+            GROUP BY day
+            """,
+            params,
+        )
+        for row in await cursor.fetchall():
+            day = str(row["day"] or "")
+            item = daily_map.setdefault(day, {
+                "day": day,
+                "requests": 0,
+                "errors": 0,
+                "total_requests": 0,
+                "fallback_requests": 0,
+                "cost_usd": 0.0,
+            })
+            item["errors"] = int(row["errors"] or 0)
+        daily_requests: list[dict[str, Any]] = []
+        for day in sorted(daily_map):
+            item = daily_map[day]
+            item["total_requests"] = item["requests"] + item["errors"]
+            daily_requests.append(item)
+        return daily_requests
+
+    async def _query_outcome_breakdown(
+        self, where_sql: str, params: list[Any]
+    ) -> list[dict[str, Any]]:
+        """按 provider/model 聚合成功用量与终态错误并计算成本指标。"""
+        db = self._require_db()
+        cursor = await db.execute(
+            f"""
+            SELECT provider, model,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(CASE WHEN fallback_used = 1 THEN 1 ELSE 0 END), 0) AS fallback_requests,
+                   COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms,
+                   COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+            FROM usage_metrics
+            WHERE {where_sql}
+            GROUP BY provider, model
+            """,
+            params,
+        )
+        usage_groups: dict[tuple[str, str], Any] = {}
+        for row in await cursor.fetchall():
+            key = (str(row["provider"] or ""), str(row["model"] or ""))
+            usage_groups[key] = row
+        cursor = await db.execute(
+            f"""
+            SELECT provider, model, COUNT(*) AS errors
+            FROM error_log
+            WHERE {where_sql}
+            GROUP BY provider, model
+            """,
+            params,
+        )
+        error_groups: dict[tuple[str, str], int] = {}
+        for row in await cursor.fetchall():
+            key = (str(row["provider"] or ""), str(row["model"] or ""))
+            error_groups[key] = int(row["errors"] or 0)
+
+        breakdown: list[dict[str, Any]] = []
+        for key in sorted(set(usage_groups) | set(error_groups)):
+            p, m = key
+            row = usage_groups.get(key)
+            req = int(row["requests"] or 0) if row is not None else 0
+            fb = int(row["fallback_requests"] or 0) if row is not None else 0
+            err = error_groups.get(key, 0)
+            total = req + err
+            cost = round(float(row["cost_usd"] or 0.0), 8) if row is not None else 0.0
+            breakdown.append({
+                "provider": p,
+                "model": m,
+                "requests": req,
+                "errors": err,
+                "total_requests": total,
+                "error_rate": round(err / total, 6) if total else 0.0,
+                "fallback_requests": fb,
+                "fallback_rate": round(fb / req, 6) if req else 0.0,
+                "avg_latency_ms": (
+                    round(float(row["avg_latency_ms"] or 0.0), 3)
+                    if row is not None else 0.0
+                ),
+                "cost_usd": cost,
+                "avg_cost_per_request_usd": round(cost / req, 8) if req else 0.0,
+            })
+        breakdown.sort(
+            key=lambda x: (x["cost_usd"], x["requests"], x["errors"]), reverse=True
+        )
+        return breakdown
+
+    async def query_outcomes(
+        self,
+        *,
+        days: int = 30,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """上线运营结果指标只读聚合（不改表、不改变计费/错误/路由口径）。
+
+        返回 period / traffic / fallback / latency / cost / breakdown：
+          - period: 成功请求数、终态错误数、总请求数、错误率
+          - traffic: 平均 QPS（requests / 窗口秒数）与按本地自然日统计的调用量
+          - fallback: fallback_used=1 的成功请求数及回退率
+          - latency: 平均/P50/P95/P99 延迟（全部成功样本）+ 流式 TTFT P95/均值
+          - cost: 总成本与单次成功请求平均成本
+          - breakdown: 按 provider/model 的请求、错误、回退、延迟与成本明细
+
+        P95/P50/P99 采用 nearest-rank（第 ceil(n*p) 个样本）；无样本时返回 None，
+        avg 字段无样本时为 0.0；TTFT 分位仅统计 stream=1 样本。
+        """
+        where_sql, params = self._build_outcome_filter(days, provider, model)
+        totals = await self._query_outcome_totals(where_sql, params)
+        latency = await self._query_outcome_latency(where_sql, params)
+        daily_requests = await self._query_outcome_daily(where_sql, params)
+        breakdown = await self._query_outcome_breakdown(where_sql, params)
+
+        requests = totals["requests"]
+        return {
+            "period": {
+                "days": days,
+                "requests": requests,
+                "errors": totals["errors"],
+                "total_requests": totals["total_requests"],
+                "error_rate": totals["error_rate"],
+            },
+            "traffic": {
+                "avg_qps": round(requests / (days * 86400.0), 10),
+                "daily_requests": daily_requests,
+            },
+            "fallback": {
+                "fallback_requests": totals["fallback_requests"],
+                "fallback_rate": totals["fallback_rate"],
+            },
+            "latency": latency,
+            "cost": {
+                "total_cost_usd": totals["total_cost_usd"],
+                "avg_cost_per_request_usd": totals["avg_cost_per_request_usd"],
+            },
+            "breakdown": breakdown,
+        }
 
     # ── Prompt 模板（SPEC §4.5，按 template_id/version 保留历史）───────
     async def _migrate_usage_columns_if_needed(self) -> None:

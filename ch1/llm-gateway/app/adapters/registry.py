@@ -16,6 +16,7 @@ ADAPTER_REGISTRY: dict[str, type[BaseAdapter]] = {
     "deepseek": OpenAICompatAdapter,
     "kimi": OpenAICompatAdapter,
     "qwen": OpenAICompatAdapter,
+    "glm": OpenAICompatAdapter,
     "ollama": OpenAICompatAdapter,
     "anthropic": AnthropicAdapter,
 }

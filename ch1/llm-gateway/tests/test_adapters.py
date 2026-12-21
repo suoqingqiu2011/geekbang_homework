@@ -12,9 +12,15 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import pytest
+
+from app.adapters.openai_compat import OpenAICompatAdapter
+from app.core.config_manager import ProviderConfig
+from app.core.http_client_pool import SharedHttpClientPool
+from app.errors import UpstreamTimeoutError
 
 from .mock_upstream import take_openai_requests
 
@@ -65,13 +71,39 @@ async def test_kimi_auth_failure_mapping(multi_gateway):
     assert r.json()["error"]["code"] == "upstream_error"
 
 
-# 上游 5xx：mock 返回 500 → 重试后仍失败，无可用 fallback → 网关透传 500
+# 上游 5xx：mock 返回 500 → 重试后仍失败，无可用 fallback
+# → 对外统一映射 502 upstream_error（message 保留上游原始 500 便于排障）
 async def test_qwen_5xx_mapping(multi_gateway):
     r = await multi_gateway["client"].post(
         "/v1/chat/completions", json=_req("qwen-max"), headers=_headers()
     )
-    assert r.status_code == 500
-    assert r.json()["error"]["code"] == "upstream_error"
+    assert r.status_code == 502
+    body = r.json()
+    assert body["error"]["code"] == "upstream_error"
+    assert "500" in body["error"]["message"]
+
+
+# Anthropic 协议上游 5xx：同样统一映射 502 upstream_error（双协议一致）
+async def test_anthropic_5xx_mapping(multi_gateway):
+    r = await multi_gateway["client"].post(
+        "/v1/chat/completions", json=_req("claude-err500"), headers=_headers()
+    )
+    assert r.status_code == 502
+    body = r.json()
+    assert body["error"]["code"] == "upstream_error"
+    assert "500" in body["error"]["message"]
+
+
+# 上游 429：保留 429 状态码与 retry_after，code 仍为 upstream_error
+# （与网关自身限流的 429 rate_limit_exceeded 通过 code 区分）
+async def test_upstream_429_mapping_keeps_status_and_retry_after(multi_gateway):
+    r = await multi_gateway["client"].post(
+        "/v1/chat/completions", json=_req("gpt-429"), headers=_headers()
+    )
+    assert r.status_code == 429
+    body = r.json()
+    assert body["error"]["code"] == "upstream_error"
+    assert body["error"]["retry_after"] == 1.0
 
 
 # 超时：mock sleep 触发 http 层 read_timeout → 网关 504 upstream_timeout
@@ -81,6 +113,34 @@ async def test_ollama_timeout_mapping(multi_gateway):
     )
     assert r.status_code == 504
     assert r.json()["error"]["code"] == "upstream_timeout"
+
+
+# provider.timeout 覆盖池级 read_timeout：池 30s、provider 0.2s，应在秒级超时
+async def test_provider_timeout_overrides_pool_default(mock_url, monkeypatch):
+    monkeypatch.setenv("MOCK_KEY", "sk-test")
+    provider = ProviderConfig(
+        name="slowp",
+        api_base_url=mock_url + "/v1",
+        api_key_env="MOCK_KEY",
+        timeout=0.2,
+        model_aliases={"slow": "timeout"},
+    )
+    pool = SharedHttpClientPool(
+        max_connections=10, max_keepalive=2,
+        connect_timeout=2.0, read_timeout=30.0,
+    )
+    await pool.initialize()
+    try:
+        adapter = OpenAICompatAdapter(provider, pool)
+        started = time.monotonic()
+        with pytest.raises(UpstreamTimeoutError):
+            await adapter.chat_complete(
+                [{"role": "user", "content": "hi"}], "timeout"
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0, f"provider timeout not applied: {elapsed:.2f}s"
+    finally:
+        await pool.close()
 
 
 # OpenAI 兼容族 · 参数透传（temperature / max_tokens）

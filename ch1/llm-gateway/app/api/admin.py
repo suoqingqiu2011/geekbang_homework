@@ -1,8 +1,8 @@
 """
 /v1/admin — 指标只读查询端点。
 
-把 CLI 已有的查询能力（summary / traces / daily）暴露为 HTTP，便于外部脚本与
-看板读取。只读、需 Bearer 鉴权、查询规模有硬上限，不提供任何写操作。
+把 CLI 已有的查询能力（summary / traces / daily / outcomes）暴露为 HTTP，便于外部
+脚本与看板读取。只读、需 Bearer 鉴权、查询规模有硬上限，不提供任何写操作。
 """
 
 from __future__ import annotations
@@ -43,6 +43,20 @@ async def summary(
     """
     ctx = await _authorize(request)
     return await ctx.store.query_summary(group_by=group_by, days=days)
+
+
+@router.get("/outcomes")
+async def outcomes(
+    request: Request,
+    days: int = Query(30, ge=1, le=365, description="回溯天数（1~365）"),
+    provider: str | None = Query(None, description="按供应商过滤"),
+    model: str | None = Query(None, description="按模型过滤"),
+) -> dict:
+    """上线运营结果指标：P95 延迟、fallback 汇总、日调用与成本均值（只读）。"""
+    ctx = await _authorize(request)
+    return await ctx.store.query_outcomes(
+        days=days, provider=provider, model=model
+    )
 
 
 @router.get("/traces")

@@ -3,6 +3,8 @@ Router — 模型路由（SPEC §4.6 / §11-5）。
 
 主策略：成本 + 延迟最低优先；thinking 权重提升"解决能力"。
 辅助：Priority / Weighted Round-Robin（以 routing_weight 加权）。
+任务选路：task_type / task_tags 映射到配置的有序候选链（链内顺序即优先级）；
+         显式 model 始终最优先；任务未配置或未命中时回退默认评分路由。
 硬约束：熔断状态、预算耗尽、容量。
 输出：按分数升序的候选链（fallback 链）。
 """
@@ -131,8 +133,17 @@ class Router:
         return cands
 
     # ── 评分 ─────────────────────────────────────────────────
-    def score_candidates(self, cands: list[Candidate], thinking_required: bool) -> list[Candidate]:
-        """按 成本/延迟(用 thinking 代理) + 解决能力 打分，升序排列（低=优）。"""
+    def score_candidates(
+        self,
+        cands: list[Candidate],
+        thinking_required: bool,
+        *,
+        preserve_order: bool = False,
+    ) -> list[Candidate]:
+        """按 成本/延迟(用 thinking 代理) + 解决能力 打分，升序排列（低=优）。
+
+        preserve_order=True 时只计算分数、保持传入顺序（任务链优先级场景）。
+        """
         if not cands:
             return []
         max_cost = max(c.cost_per_million for c in cands) or 1.0
@@ -144,7 +155,45 @@ class Router:
             lack_think = 1.0 - c.thinking_capability
             raw = w_cost * cost_norm + w_think * lack_think
             c.score = raw / c.routing_weight
+        if preserve_order:
+            return list(cands)
         return sorted(cands, key=lambda c: c.score)
+
+    # ── 任务选路 ─────────────────────────────────────────────
+    @staticmethod
+    def resolve_task_chain(
+        task_type: Optional[str],
+        task_tags: Optional[list[str]],
+        task_type_routes: Optional[dict[str, list[str]]] = None,
+        task_tag_routes: Optional[dict[str, list[str]]] = None,
+    ) -> list[str]:
+        """把任务类型/任务标签解析为有序模型名链（去重，保持声明顺序）。
+
+        先拼 task_type 对应的链，再按请求 task_tags 的顺序依次拼接各标签链。
+        未配置的任务类型/标签只记录日志并跳过；全部未命中返回空列表。
+        """
+        type_routes = task_type_routes or {}
+        tag_routes = task_tag_routes or {}
+        chain: list[str] = []
+        seen: set[str] = set()
+
+        def _append(route: Optional[list[str]]) -> None:
+            for model_name in route or []:
+                if model_name not in seen:
+                    seen.add(model_name)
+                    chain.append(model_name)
+
+        if task_type:
+            route = type_routes.get(task_type)
+            if route is None:
+                logger.info("Unknown task_type in routing config: %s", task_type)
+            _append(route)
+        for tag in task_tags or []:
+            route = tag_routes.get(tag)
+            if route is None:
+                logger.info("Unknown task tag in routing config: %s", tag)
+            _append(route)
+        return chain
 
     # ── 路由主入口 ───────────────────────────────────────────
     async def route(
@@ -155,6 +204,10 @@ class Router:
         *,
         requested_model: Optional[str] = None,
         thinking_required: bool = False,
+        task_type: Optional[str] = None,
+        task_tags: Optional[list[str]] = None,
+        task_type_routes: Optional[dict[str, list[str]]] = None,
+        task_tag_routes: Optional[dict[str, list[str]]] = None,
         budget_usd: float = 0.0,
         spent_usd: float = 0.0,
         max_tokens: Optional[int] = None,
@@ -162,20 +215,56 @@ class Router:
     ) -> list[Candidate]:
         """
         返回按优先级排序的候选链。
-        若请求指定模型，则仅返回该模型（及其 alias 解析）。
+        若请求指定模型，则仅返回该模型（及其 alias 解析），任务路由不生效。
+        否则若命中 task_type / task_tags 路由，按其候选链顺序返回（链内顺序即优先级，
+        不再按评分重排）；未配置/未命中/链内模型均不存在时回退默认评分路由。
         上下文窗口超限的候选被过滤；若全部超限则回退到未过滤列表（软约束）。
-        熔断 OPEN / 预算耗尽的候选被过滤。
+        熔断 OPEN / 预算耗尽的候选被过滤（spent_usd 已由调用方按预算周期窗口统计）。
         全部被过滤 → ModelUnavailableError。
         """
         cands = self.build_candidates(models, providers)
+        preserve_order = False
 
         if requested_model:
             matched = [c for c in cands if c.model_name == requested_model]
             if not matched:
                 raise ModelUnavailableError(f"Model not available: {requested_model}")
             cands = matched
+        elif task_type or task_tags:
+            chain = self.resolve_task_chain(
+                task_type, task_tags, task_type_routes, task_tag_routes
+            )
+            if chain:
+                by_name = {c.model_name: c for c in cands}
+                task_cands: list[Candidate] = []
+                for model_name in chain:
+                    cand = by_name.get(model_name)
+                    if cand is None:
+                        logger.warning(
+                            "Task route references unknown model: %s (ignored)", model_name
+                        )
+                        continue
+                    task_cands.append(cand)
+                if task_cands:
+                    # 任务链是显式优先级：保持链内顺序，不按成本/thinking 重排
+                    cands = task_cands
+                    preserve_order = True
+                else:
+                    logger.info(
+                        "Task route matched no available model (task_type=%s, task_tags=%s); "
+                        "falling back to default routing",
+                        task_type, task_tags,
+                    )
+            else:
+                logger.info(
+                    "No task route matched (task_type=%s, task_tags=%s); "
+                    "falling back to default routing",
+                    task_type, task_tags,
+                )
 
-        ordered = self.score_candidates(cands, thinking_required)
+        ordered = self.score_candidates(
+            cands, thinking_required, preserve_order=preserve_order
+        )
 
         # ★ 上下文窗口软过滤：仅对显式配置了 context_window(>0) 的模型生效。
         #   若过滤后为空，回退到未过滤列表——宁可让上游返回 400，也不在本层制造硬失败，
@@ -238,6 +327,7 @@ class Router:
         #   可能超支的候选，防止实际 token 用量超预算后才被发现（费用无法撤销）。
         #   分价模式下按 prompt/completion 分别计费（典型占比 _PROMPT_RATIO_DEFAULT），
         #   更贴近真实账单（两者单价通常差数倍）。
+        #   spent_usd 由调用方按 budget_period 窗口统计（all/day/week/month）。
         if budget_usd > 0:
             # prompt 用量采用请求的真实估算（长 prompt 场景不再按 completion 上限
             # 的固定占比折算而系统性低估）；completion 采用 max_tokens 上限。

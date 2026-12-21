@@ -27,8 +27,10 @@ async def test_nonstream_failure_attribution(gateway):
     r = await gateway["client"].post(
         "/v1/chat/completions", json=body, headers=_headers()
     )
-    assert r.status_code == 500  # 上游 5xx 原样透传（既有语义）
-    assert r.json()["error"]["code"] == "upstream_error"
+    assert r.status_code == 502  # 上游 5xx 对外统一映射 502 upstream_error
+    body_json = r.json()
+    assert body_json["error"]["code"] == "upstream_error"
+    assert "500" in body_json["error"]["message"]  # message 保留上游原始状态
 
     ctx = gateway["ctx"]
     trace = await _db_row(

@@ -1,7 +1,8 @@
 """
 OpenAICompatAdapter — 兼容 OpenAI Chat Completions 协议的供应商适配器。
 
-覆盖：OpenAI、DeepSeek、Kimi (Moonshot)、Qwen (DashScope compatible)、Ollama。
+覆盖：OpenAI、DeepSeek、Kimi (Moonshot)、Qwen (DashScope compatible)、
+GLM（智谱 BigModel）、Ollama。
 差异仅在于 base_url 与 API Key（均从 ProviderConfig 读取）。
 """
 
@@ -160,6 +161,7 @@ class OpenAICompatAdapter(BaseAdapter):
             headers.update(self._trace_headers(trace_id))
             resp = await client.post(
                 self._endpoint, json=body, headers=headers,
+                timeout=self._request_timeout(),
             )
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(f"Upstream timeout ({self.provider.name}): {exc}") from exc
@@ -223,6 +225,7 @@ class OpenAICompatAdapter(BaseAdapter):
             fallback_body = {k: v for k, v in body.items() if k != "stream_options"}
         headers = await self._headers()
         headers.update(self._trace_headers(trace_id))
+        timeout = self._request_timeout()
 
         t0 = time.monotonic()
         ttft: Optional[float] = None
@@ -237,7 +240,8 @@ class OpenAICompatAdapter(BaseAdapter):
             for attempt, request_body in enumerate(request_bodies):
                 try:
                     async with client.stream(
-                        "POST", self._endpoint, json=request_body, headers=headers
+                        "POST", self._endpoint, json=request_body, headers=headers,
+                        timeout=timeout,
                     ) as resp:
                         await self._raise_for_status(resp)
                         async for line in resp.aiter_lines():

@@ -19,9 +19,12 @@ OpenAI 兼容的自建 LLM 网关：统一接入多家供应商，提供智能�
 | Prompt 注入检测 | `app/core/validator.py` | 消息内容命中规则即拒绝 |
 | 提示词模板 | `app/core/prompt_renderer.py`、`app/api/templates.py` | `/v1/templates`、`/ui/templates`、CLI |
 | 用量 / 追踪 / 计费 | `app/storage/metrics_store.py` | SQLite + CLI + `/v1/admin` |
+| 上线运营结果指标 | `app/storage/metrics_store.py` | `/v1/admin/outcomes`、`cli.gateway_cli outcomes` |
 | 指标与健康检查 | `app/main.py`、`app/core/metrics_collector.py` | `/healthz`、`/readyz`、`/metrics` |
 | 配置加载与热更新 | `app/core/config_manager.py` | `config/gateway.yaml` + 环境变量 |
 | 运维 CLI | `cli/gateway_cli.py` | `python -m cli.gateway_cli ...` |
+| 压测脚本（QPS / 并发 / P95） | `scripts/benchmark.py` | 手动运行 `python scripts/benchmark.py --mock ...` |
+| 一键功能验收（7 项 CLI 检查） | `scripts/verify.py`、`scripts/verify.sh` | 手动运行 `python scripts/verify.py --mock` |
 
 ### 请求管道
 
@@ -60,8 +63,8 @@ curl.exe http://127.0.0.1:8000/v1/models -H "Authorization: Bearer sk-gateway-de
 
 ```bash
 # 1. 环境
-python -m venv .venv
-source .venv/Scripts/activate         # Linux/macOS 激活虚拟环境
+python3 -m venv .venv
+source .venv/bin/activate             # Linux/macOS 激活虚拟环境
 pip install -r requirements-dev.txt
 
 # 2. 配置（填入各 Provider Key；密钥不硬编码，均从环境变量读取）
@@ -70,7 +73,7 @@ export DEEPSEEK_API_KEY="sk-your-key"   # 或临时设置单个变量
 
 # 3. 启动（务必用虚拟环境解释器；系统 python 未装项目依赖，
 #    会报 ModuleNotFoundError: No module named 'dotenv'）
-.venv/Scripts/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 # 4. 冒烟
 curl http://127.0.0.1:8000/healthz
@@ -78,6 +81,8 @@ curl http://127.0.0.1:8000/readyz
 curl http://127.0.0.1:8000/metrics
 curl http://127.0.0.1:8000/v1/models -H "Authorization: Bearer sk-gateway-dev"
 ```
+
+> **虚拟环境目录布局由创建它的系统决定**：Linux / macOS 生成 `.venv/bin/`，Windows（含 Git Bash）生成 `.venv/Scripts/`，两者不能混用。切换系统后请重新执行 `python3 -m venv .venv`（Windows 为 `python -m venv .venv`）。本文其余标注“Linux / macOS / Git Bash”的 Bash 示例默认按 Windows Git Bash 布局 `.venv/Scripts/python` 编写；在真正的 Linux / macOS 上请改为 `.venv/bin/python`。
 
 > 首次调用对话接口前注意：`model` 可省略，但省略时网关会按成本/思考能力评分自动选路，实际命中的供应商/模型可能出乎意料（响应体 `model` 会回显）。需要固定时显式传 `model`（如 `"deepseek-chat"`），可选值见 `GET /v1/models` 或 `config/gateway.yaml` 的 `available_models`。
 
@@ -98,10 +103,11 @@ api_keys:
   - key: sk-gateway-team-a
     user: team-a                # 服务端覆盖请求体 user
     project: proj-a             # 服务端覆盖请求体 project（限流桶与预算累计按此归集）
-    budget_usd: 0.05            # 该 Key 的单请求硬性预算上限
+    budget_usd: 0.05            # 该 Key 的硬性预算上限（按 budget_period 周期累计）
+    budget_period: day          # 预算统计周期：all（默认）| day | week | month
 ```
 
-> **接入注意（绑定 Key）**：绑定后 `user` / `project` 以服务端配置为准，请求体中的同名字段会被忽略；`budget_usd` 不再是"客户端说了算"——实际生效值取 **服务端硬配额与请求值中更严者**。因此客户端传 `budget_usd: 0`（旧约定为"不限制"）在绑定 Key 上会变为受硬配额约束，可能首次出现 `402 budget_exhausted`。接入绑定 Key 时请按服务端配额评估单次请求成本，不要再依赖 `0 = 不限制`。通过 `GATEWAY_API_KEYS` 环境变量注入的 Key 不携带绑定信息，行为与纯字符串一致。
+> **接入注意（绑定 Key）**：绑定后 `user` / `project` 以服务端配置为准，请求体中的同名字段会被忽略；`budget_usd` 不再是"客户端说了算"——实际生效值取 **服务端硬配额与请求值中更严者**。因此客户端传 `budget_usd: 0`（旧约定为"不限制"）在绑定 Key 上会变为受硬配额约束，可能首次出现 `402 budget_exhausted`。绑定配置了 `budget_usd` 时，统计周期强制以服务端 `budget_period` 为准（缺省 `all`），客户端传 `budget_period` 不生效。接入绑定 Key 时请按服务端配额评估单次请求成本，不要再依赖 `0 = 不限制`。通过 `GATEWAY_API_KEYS` 环境变量注入的 Key 不携带绑定信息，行为与纯字符串一致。
 
 上游 Key 均从环境变量读取，不写入配置文件：
 
@@ -111,10 +117,13 @@ api_keys:
 | OpenAI | `OPENAI_API_KEY` | |
 | Kimi | `KIMI_API_KEY` | |
 | Qwen | `QWEN_API_KEY` | |
+| GLM（智谱） | `GLM_API_KEY` | OpenAI 兼容端点 `/api/paas/v4` |
 | Anthropic | `ANTHROPIC_API_KEY` | |
 | Ollama | — | 本地服务，不配置 `api_key_env` |
 
 未配置 Key 的 Provider 会在路由阶段被剔除，不会发出非法请求，也不会计入熔断失败。
+
+> **Anthropic 接入说明**：中国大陆无法直连/充值官方 Claude，`config/gateway.yaml` 中 `providers.anthropic.api_base_url` 默认指向兼容 Anthropic Messages 协议的第三方中转站，并将对外模型名 `claude-3-5-sonnet` 映射到中转站实际可用模型（当前为 `claude-fable-5-2`，旧的 `claude-3-5-sonnet-20241022` 在中转站已停用）。若使用官方 Key，只需把 `api_base_url` 改回 `https://api.anthropic.com` 并按需调整 `model_aliases`（配置支持热更新），无需改动代码。真实调用记录见「验收记录：真实 Anthropic（Messages 协议）调用（经第三方中转站）」。
 
 ## 配置说明
 
@@ -128,10 +137,11 @@ api_keys:
 | `storage` | SQLite 路径、trace TTL、观察表保留天数 |
 | `rate_limit` | 令牌桶速率与各层上限 |
 | `circuit_breaker` | 失败阈值、恢复时间、半开探针数 |
-| `http_pool` | 连接池大小与上游超时 |
-| `api_keys` | 网关准入 Key；支持 `{key, user, project, budget_usd}` 对象写法做主体绑定与硬配额（见「鉴权与 Provider Key」） |
-| `providers` | 供应商地址、Key 环境变量、价格、能力、模型别名 |
+| `http_pool` | 连接池大小与池级默认超时（`provider.timeout` 可覆盖读取超时） |
+| `api_keys` | 网关准入 Key；支持 `{key, user, project, budget_usd, budget_period}` 对象写法做主体绑定与硬配额（见「鉴权与 Provider Key」） |
+| `providers` | 供应商地址、Key 环境变量、价格、能力、模型别名、读取超时 |
 | `available_models` | 对外模型名、所属供应商、路由权重、可选上下文窗口 |
+| `task_routing` | 任务类型 / 任务标签 → 有序候选链（按任务选路，见「智能路由」） |
 
 ### 环境变量覆盖
 
@@ -157,31 +167,32 @@ api_keys:
 | openai | `json_schema` | 2.5 | 10.0 | 0.9 |
 | kimi | `json_object` | 1.0 | 3.5 | 0.85 |
 | qwen | `json_object` | 0.8 | 3.0 | 0.75 |
+| glm | `json_object` | 0.7 | 0.7 | 0.8 |
 | anthropic | `none` | 3.0 | 15.0 | 0.95 |
 | ollama | `json_object` | 0.0 | 0.0 | 0.4 |
 
 `structured_output` 决定网关如何向上游传递 `response_format`：`json_schema` 原样透传；`json_object` 降级为 JSON 对象模式并补充提示词；`none` 不转发原生约束，由适配器用提示方式兜底。本地 validator 始终是最终校验权威。
 
-### 上游超时：只有 `http_pool.read_timeout` 生效
+### 上游超时：provider 级覆盖 + 池级默认值
 
-`providers.<name>.timeout` 目前**只被解析、未接线**（`ProviderConfig.timeout` 无任何消费方），改它不会影响实际超时。所有上游调用共用一个连接池超时：
+超时按 provider 生效：
 
 ```yaml
 http_pool:
-  connect_timeout: 5.0
-  read_timeout: 60.0     # 真正生效的上游超时
+  connect_timeout: 5.0   # 连接 / 写入 / 池等待（全局）
+  read_timeout: 60.0     # 读取超时默认值（全局）
+
+providers:
+  deepseek:
+    timeout: 30.0        # 可选：覆盖该 provider 的读取超时
 ```
 
-env 覆盖：`GATEWAY_POOL_CONNECT_TO` / `GATEWAY_POOL_READ_TO`。修改后由配置监听热重载，`http_pool.update_params()` 会重建客户端，**无需重启**。
+- `providers.<name>.timeout` 显式配置时，作为该供应商的**读取超时**；连接、写入、池等待仍沿用 `http_pool.connect_timeout`。
+- 未配置 `timeout` 时，读取超时回退到 `http_pool.read_timeout`。
+- 每次上游请求按当前配置构造超时，配置热更新后**无需重建连接池即可生效**。
+- env 覆盖：`GATEWAY_POOL_CONNECT_TO` / `GATEWAY_POOL_READ_TO` 控制池级默认值。
 
-为避免"改了却没生效"，配置加载时若显式写了 `providers.<name>.timeout` 且与 `http_pool.read_timeout` 不一致，会打印 warning：
-
-```text
-WARNING Provider 'deepseek' 的 timeout=0.001s 不会生效：上游超时统一由
-        http_pool.read_timeout=60.000s 控制（env GATEWAY_POOL_READ_TO）
-```
-
-该提示**只告警、不改变任何行为**（`ProviderConfig.timeout` 仍按配置保存）。
+超时异常统一映射为 `upstream_timeout`（504），并按可重试错误进入退避重试 / 熔断 / fallback 链。
 
 ### 计费与定价（prompt / completion 分价）
 
@@ -213,6 +224,7 @@ providers:
 | GET | `/v1/admin/summary` | Bearer | 累计用量概览；`group_by=provider\|model\|provider_model` 分组，`days` 时间窗 |
 | GET | `/v1/admin/traces` | Bearer | 最近追踪记录；`provider/model/status/days` 过滤 |
 | GET | `/v1/admin/daily` | Bearer | 按天聚合用量与成本；`provider/model` 过滤 |
+| GET | `/v1/admin/outcomes` | Bearer | 上线运营结果指标（P95 延迟、fallback、日调用、成本均值）；`days/provider/model` 过滤 |
 | GET | `/healthz` | 无 | 存活探针 |
 | GET | `/readyz` | 无 | 就绪探针 |
 | GET | `/metrics` | 无 | Prometheus 文本指标 |
@@ -239,13 +251,16 @@ providers:
 | `user` | string | 用户标识，默认 `anonymous`；Key 绑定主体时被服务端值覆盖 |
 | `project` | string | 项目标识，默认 `default`；参与限流与预算累计；Key 绑定主体时被服务端值覆盖 |
 | `budget_usd` | float | 项目预算；`0` 表示不限制。Key 配置了硬配额时，实际生效值 = `min(硬配额, budget_usd)`（忽略其中的 `0`），客户端只能收紧 |
+| `budget_period` | string，可选 | 预算统计周期：`all`（默认，历史累计）/ `day` / `week`（周一起）/ `month`，按网关本地时区自然日/周/月切分；绑定 Key 配置了 `budget_usd` 时以服务端周期为准 |
 | `thinking` | bool | 要求更高思考能力，路由时提高能力权重 |
+| `task_type` | string，可选 | 任务类型（如 `code` / `summarize`），按 `task_routing.types` 选择候选链；显式 `model` 优先 |
+| `task_tags` | string[]，可选，最多 8 个 | 任务标签（如 `cheap` / `long_context`），按 `task_routing.tags` 依次拼接候选链并去重 |
 | `trace_id` | string，可选 | 调用方指定追踪 ID |
 | `template_id` | string，可选 | 引用提示词模板 |
 | `template_version` | int，可选 | 模板版本，缺省最新 |
 | `template_vars` | object | 模板变量；设置 `template_id` 时必填 |
 
-> `model` 为可选字段。省略时网关在**全部已配置 Key 的候选**里按「成本 + 思考能力」评分自动选路，**可能命中任意供应商**（如 qwen / kimi / anthropic），并非固定走 deepseek。响应体的 `model` 字段会回显实际命中的模型。需要固定供应商/模型时，请显式传 `model`，取值范围见 `config/gateway.yaml` 的 `available_models`（如 `deepseek-chat`、`qwen-max`）。下方示例均显式指定 `model`，便于复现。
+> `model` 为可选字段。省略时：若传了 `task_type` / `task_tags` 且命中 `task_routing` 配置，则沿对应候选链依次尝试；否则在**全部已配置 Key 的候选**里按「成本 + 思考能力」评分自动选路，**可能命中任意供应商**（如 qwen / kimi / anthropic），并非固定走 deepseek。响应体的 `model` 字段会回显实际命中的模型。需要固定供应商/模型时，请显式传 `model`，取值范围见 `config/gateway.yaml` 的 `available_models`（如 `deepseek-chat`、`qwen-max`）。下方示例均显式指定 `model`，便于复现。
 
 ### 普通对话（非流式）
 
@@ -400,7 +415,7 @@ curl -sS -X POST http://localhost:8000/v1/chat/completions \
 JSON
 ```
 
-非流式路径在返回前完成校验，并尝试自动修复（如提取首个平衡的 `{...}` / `[...]` 块）。仍不通过则按可重试错误进入重试 / fallback；全部失败返回 `502 structured_output_failed`。
+非流式路径在返回前完成校验，并尝试自动修复（按对象优先、逐个候选用严格 JSON 解析器提取文案中的平衡 `{...}` / `[...]` 块，感知字符串与转义）；严格解析会拒绝 `NaN` / `Infinity` 等非标准常量（按校验失败处理）。校验通过后响应 `content` 统一回写为重新序列化的规范 JSON（去除前后缀说明文本），客户端可直接 `json.loads`。仍不通过则按可重试错误进入重试 / fallback；全部失败返回 `502 structured_output_failed`。
 
 ### 流式输出（Server-Sent Events）
 
@@ -504,7 +519,7 @@ JSON
 
 > **与既有 validation 契约的关系：** 上面的“chunks → validation → `[DONE]`”描述的是默认模式；缓冲模式是其可选扩展：成功时仍在 `[DONE]` 前输出 `validation(status:"ok")`，失败时不输出内容、只输出 error 事件，因此不会出现 `status:"error"`。两种模式下，若所有候选均失败、未产生可用输出，都只返回 error 事件（默认模式同样如此），并非契约冲突。
 >
-> 另注意：validation 判定的是拼接后经 validator 处理（含平衡块提取修复）的结果；默认模式不回写修复内容，所以 `status:"ok"` 不代表客户端已收到的原始 chunk 本身就是纯 JSON。缓冲模式下发的是重新序列化后的合法 JSON，不存在该歧义。
+> 另注意：validation 判定的是拼接后经 validator 处理（含平衡块提取修复）的结果；默认模式不回写修复内容，所以 `status:"ok"` 不代表客户端已收到的原始 chunk 本身就是纯 JSON（trace 的 `structured_validation` span 会以 `repaired` 标记是否发生修复）。缓冲模式下发的是重新序列化后的合法 JSON，不存在该歧义。
 
 ### 模板管理 HTTP 端点（`/v1/templates`）
 
@@ -657,14 +672,137 @@ curl -X DELETE http://127.0.0.1:8000/v1/templates/tpl-greet -H "Authorization: B
 
 - 候选来自 `available_models`，按「成本 + 思考能力」评分：成本归一化后与能力缺口加权，再除以 `routing_weight`，分数越低越优先。
 - 请求带 `thinking: true` 时提高能力权重（成本让位）。
+- **按任务选路**：配置 `task_routing` 后，请求可用 `task_type` / `task_tags` 选择有序候选链（链内顺序即优先级，不再按评分重排）：
+  - `task_type` 匹配 `task_routing.types.<name>`；`task_tags` 按请求顺序依次匹配 `task_routing.tags.<tag>` 并追加去重（`task_type` 链在前）。
+  - 显式 `model` 始终最优先，传了 `model` 时不应用任务路由。
+  - 未配置/未命中的任务类型或标签时，回退默认评分路由（不报错）。
+  - **配置校验**：`task_routing` 链内模型必须已在 `available_models` 中声明；引用未声明模型时整份配置加载失败（热更新保留旧配置并告警，首次加载失败则拒绝启动），不会在运行时静默跳过。
+  - 任务链与其余硬约束叠加生效（缺失 Key、熔断、上下文窗口、预算）。
 - 硬过滤依次为：显式 `model` 匹配、缺失 Key、熔断 OPEN、上下文窗口（软过滤，全部超限时回退全量）、预算（按 `max_tokens` 预估最大成本）。
 - 请求未指定 `model` 时，路由确定首选模型后会补检 per-model 限流层。
 - 所有候选都被过滤：无可用模型返回 `503 model_unavailable`，预算不足返回 `402 budget_exhausted`。
 
+```yaml
+# config/gateway.yaml
+task_routing:
+  types:
+    code: [deepseek-chat, glm-4-plus, gpt-4o]
+    summarize: [glm-4-plus, qwen-max, deepseek-chat]
+    reasoning: [deepseek-reasoner, claude-3-5-sonnet, gpt-5]
+  tags:
+    cheap: [deepseek-chat, glm-4-plus, qwen-max]
+    long_context: [kimi-k2, gpt-4o, claude-3-5-sonnet]
+```
+
+#### 按任务选路用例
+
+以下 4 个用例分别演示：按 `task_type` 选链、按 `task_tags` 选链、类型+标签合并去重、显式 `model` 覆盖任务路由。均省略 `model`（用例 4 除外），响应体 `model` 回显实际命中的模型；未配置对应 Provider Key 的候选会在路由阶段被跳过，沿链继续尝试下一候选。
+
+**用例 1：按任务类型选链（`task_type: reasoning`）** —— 命中 `reasoning` 链 `[deepseek-reasoner, claude-3-5-sonnet, gpt-5]`，链首 `deepseek-reasoner` 优先（无需传 `thinking: true`）。
+
+Windows（PowerShell）：
+
+```powershell
+$json = '{"messages":[{"role":"user","content":"用一句话解释快速排序"}],"task_type":"reasoning","max_tokens":256}'
+[System.IO.File]::WriteAllText("$env:TEMP\req.json", $json, (New-Object System.Text.UTF8Encoding($false)))
+
+curl.exe -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-dev" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req.json"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-gateway-dev" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"messages":[{"role":"user","content":"用一句话解释快速排序"}],"task_type":"reasoning","max_tokens":256}
+JSON
+```
+
+**用例 2：按任务标签选链（`task_tags: ["long_context"]`）** —— 命中 `long_context` 链 `[kimi-k2, gpt-4o, claude-3-5-sonnet]`，链首 `kimi-k2` 优先；若 `KIMI_API_KEY` 未配置则自动沿链回退到 `gpt-4o` 等下一候选（fallback 沿任务链执行）。
+
+Windows（PowerShell）：
+
+```powershell
+$json = '{"messages":[{"role":"user","content":"总结这份长文档的要点"}],"task_tags":["long_context"],"max_tokens":256}'
+[System.IO.File]::WriteAllText("$env:TEMP\req.json", $json, (New-Object System.Text.UTF8Encoding($false)))
+
+curl.exe -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-dev" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req.json"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-gateway-dev" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"messages":[{"role":"user","content":"总结这份长文档的要点"}],"task_tags":["long_context"],"max_tokens":256}
+JSON
+```
+
+**用例 3：任务类型 + 任务标签组合（`task_type: summarize` + `task_tags: ["cheap"]`）** —— `summarize` 链 `[glm-4-plus, qwen-max, deepseek-chat]` 在前，`cheap` 链 `[deepseek-chat, glm-4-plus, qwen-max]` 依次追加去重，最终候选链为 `[glm-4-plus, qwen-max, deepseek-chat]`：链首 `glm-4-plus` 优先，重复模型不会二次尝试。
+
+Windows（PowerShell）：
+
+```powershell
+$json = '{"messages":[{"role":"user","content":"把这段话压缩成三点"}],"task_type":"summarize","task_tags":["cheap"],"max_tokens":256}'
+[System.IO.File]::WriteAllText("$env:TEMP\req.json", $json, (New-Object System.Text.UTF8Encoding($false)))
+
+curl.exe -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-dev" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req.json"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-gateway-dev" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"messages":[{"role":"user","content":"把这段话压缩成三点"}],"task_type":"summarize","task_tags":["cheap"],"max_tokens":256}
+JSON
+```
+
+**用例 4：显式 `model` 覆盖任务路由（`model: qwen-max` + `task_type: code`）** —— 显式 `model` 最优先，任务链不生效，响应 `model` 为 `qwen-max`（该 Provider 未配置 Key 时返回 `503 model_unavailable`；任务路由则不同，会沿链跳过无 Key 候选）。
+
+Windows（PowerShell）：
+
+```powershell
+$json = '{"model":"qwen-max","messages":[{"role":"user","content":"写一个快排"}],"task_type":"code","max_tokens":256}'
+[System.IO.File]::WriteAllText("$env:TEMP\req.json", $json, (New-Object System.Text.UTF8Encoding($false)))
+
+curl.exe -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-dev" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req.json"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-gateway-dev" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"model":"qwen-max","messages":[{"role":"user","content":"写一个快排"}],"task_type":"code","max_tokens":256}
+JSON
+```
+
 ### 重试与降级
 
 - 可重试：`408`、`425`、`429`、`500/502/503/504`、超时与常见网络错误；默认最多 3 次，指数退避（0.5s 起、上限 8s、20% 抖动）。
-- 认证失败（上游 401/403）不重试，对外统一映射为 `502`，不泄漏上游鉴权细节。
+- 认证失败（上游 401/403）不重试，对外统一映射为 `502 upstream_error`，不泄漏上游鉴权细节。
+- 上游 5xx（`500/502/503/504`）在重试/降级均失败后**对外统一映射为 `502 upstream_error`**（message 保留上游原始状态码与摘要，便于排障）；上游 `429` 保留 `429` 状态码与 `retry_after`、`code` 仍为 `upstream_error`；上游 `400/404/408/422/425` 保留原状态码（其中 `400` 会先用于 `response_format` 降级判断）。
 - 缺少 Key 视为配置问题：跳过该候选、不重试、不计入熔断。
 - 单候选重试耗尽后切换下一候选；流式请求一旦某候选成功即停止，避免多个供应商的内容拼接。
 - **流式首字节后失败即终止**：已向客户端下发 delta/finish_reason 后不再 fallback，防止把下一候选的输出拼接到半截内容之后；未下发字节时仍正常重试/切换候选。
@@ -681,10 +819,286 @@ curl -X DELETE http://127.0.0.1:8000/v1/templates/tpl-greet -H "Authorization: B
 
 令牌桶按四层检查，**最严格者生效**：`per-model > per-endpoint > per-project > per-user`。请求被拒返回 `429 rate_limit_exceeded`（含 `retry_after`），且不消耗任何层的令牌；桶缓存有 LRU 上限，防止随机 key 造成内存增长。
 
+### 预算与周期配额
+
+请求预算由 `budget_usd`（金额上限，`0` 表示不限制）与 `budget_period`（统计周期）共同决定。`budget_period` 支持以下取值：
+
+| 取值 | 统计窗口（网关本地时区） | 说明 |
+|---|---|---|
+| `all` | 不限起点 | 默认值；历史累计，行为与旧版一致 |
+| `day` | 当日 00:00 起 | 跨日自动进入新窗口 |
+| `week` | 本周一 00:00 起 | 周一为一周起点，跨周自动滚动 |
+| `month` | 本月 1 日 00:00 起 | 自然月，跨月自动滚动 |
+
+- 取值非法时请求返回 `400 invalid_request`；`budget_usd = 0` 时 `budget_period` 无实际作用。
+- 周期窗口按**网关本地时区**实时计算，每次请求查询 `usage_metrics.created_at >= 窗口起点` 的累计花费，**无需定时重置任务**。
+- 计费归属：请求完成写入 `usage_metrics` 时按写入时间归属窗口（跨零点 / 跨月的长流式请求记在完成时刻所在窗口）。
+
+#### 配置示例：Key 绑定周期配额
+
+在 `config/gateway.yaml` 的 `api_keys` 中使用对象写法，可用 `budget_period` 为不同租户配置不同周期（保存后原子热更新，无需重启）：
+
+```yaml
+# config/gateway.yaml
+api_keys:
+  - key: sk-gateway-test          # 本地 .env.example 默认准入的测试 Key，可直接用于本地验证
+    user: team-day
+    project: proj-day
+    budget_usd: 2.0          # 每日预算 $2（网关本地时区自然日）
+    budget_period: day
+  - key: sk-team-week-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  # 占位示例：需自行加入准入名单
+    user: team-week
+    project: proj-week
+    budget_usd: 10.0         # 每周预算 $10（本周一 00:00 起）
+    budget_period: week
+  - key: sk-team-month-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    user: team-month
+    project: proj-month
+    budget_usd: 30.0         # 每月预算 $30（本月 1 日 00:00 起）
+    budget_period: month
+  - key: sk-team-all-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    project: proj-all
+    budget_usd: 100.0        # 省略 budget_period 等价于 all（历史累计）
+```
+
+- 配置中的 `budget_period` 大小写不敏感（统一按小写解析）；请求体中的 `budget_period` 需使用小写取值（`all` / `day` / `week` / `month`）。非法取值会导致配置加载失败：热更新保留旧配置并输出错误日志，首次加载失败则网关拒绝启动；请求体传非法值则返回 `400 invalid_request`。
+- **绑定 Key 的准入**：绑定信息只来自 YAML 的 `api_keys` 对象写法，`GATEWAY_API_KEYS` 只决定准入名单。若设置了 `GATEWAY_API_KEYS`（`.env.example` 默认为 `sk-gateway-dev,sk-gateway-test`），绑定 Key **也必须出现在该环境变量中**，否则请求会先被鉴权拒绝并返回 `401 invalid_auth`。新增自定义 Key 时需同时写入 `config/gateway.yaml` 的 `api_keys` 和 `GATEWAY_API_KEYS`（修改 `.env` 后需重启网关；仅修改 YAML 绑定可热更新）；也可以清空 `GATEWAY_API_KEYS`，让 YAML 的 `api_keys` 作为准入名单。
+- 本地最小验证：把上面第一条 `sk-gateway-test` 的绑定写入 `config/gateway.yaml` 的 `api_keys`（保存后热更新），再用下文的 `Authorization: Bearer sk-gateway-test` 调用即可；未配置绑定但已在准入名单中的 Key 仍会按请求体的 `budget_usd` / `budget_period` 生效。
+
+#### 调用说明：请求级预算与绑定覆盖
+
+**1. 请求级预算（未绑定 Key，或绑定 Key 未配置 `budget_usd`）**
+
+在请求体中同时传 `budget_usd` 与 `budget_period`；省略 `budget_period` 时按 `all` 处理：
+
+```json
+{
+  "model": "deepseek-chat",
+  "messages": [{"role": "user", "content": "你好"}],
+  "budget_usd": 0.5,
+  "budget_period": "day",
+  "max_tokens": 256
+}
+```
+
+Windows（PowerShell）：
+
+```powershell
+$json = '{"model":"deepseek-chat","messages":[{"role":"user","content":"你好"}],"budget_usd":0.5,"budget_period":"day","max_tokens":256}'
+[System.IO.File]::WriteAllText("$env:TEMP\req.json", $json, (New-Object System.Text.UTF8Encoding($false)))
+
+curl.exe -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-dev" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req.json"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-gateway-dev" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"model":"deepseek-chat","messages":[{"role":"user","content":"你好"}],"budget_usd":0.5,"budget_period":"day","max_tokens":256}
+JSON
+```
+
+把 `budget_period` 换成 `week` 或 `month` 即可按周 / 月统计；`budget_usd` 按项目（`project`）在当前窗口内累计判定。
+
+**2. 绑定 Key 的周期配额（服务端强制生效）**
+
+若 Key 绑定为 `budget_usd: 2.0, budget_period: day`，客户端传更大的金额或更长的周期都不会放宽服务端配额：
+
+- 实际生效金额 = `min(服务端 budget_usd, 请求 budget_usd)`（两者中忽略 `0`，都为 `0` 才不限制）；
+- 实际生效周期 = 服务端 `budget_period`（缺省 `all`），请求体的 `budget_period` 被忽略。
+
+> 前置条件：先按上方「配置示例」把 `sk-gateway-test` 的绑定写入 `config/gateway.yaml` 的 `api_keys`（保存后热更新）；`.env.example` 默认的 `GATEWAY_API_KEYS=sk-gateway-dev,sk-gateway-test` 已准入该 Key。直接使用未配置的占位 Key（如 `sk-team-day-xxxxxxxx...`）调用会返回 `401 invalid_auth`；如你的 `.env` 未包含 `sk-gateway-test`，请把下方请求头中的 Key 换成 `GATEWAY_API_KEYS` 中实际存在的值，并在 YAML 中为它配置绑定。
+
+例如以下请求即使客户端传了 `budget_usd: 100`、`budget_period: month`，仍按 **每日 $2** 判定：
+
+Windows（PowerShell）：
+
+```powershell
+$json = '{"model":"deepseek-chat","messages":[{"role":"user","content":"你好"}],"budget_usd":100,"budget_period":"month","max_tokens":256}'
+[System.IO.File]::WriteAllText("$env:TEMP\req.json", $json, (New-Object System.Text.UTF8Encoding($false)))
+
+curl.exe -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-test" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req.json"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-gateway-test" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"model":"deepseek-chat","messages":[{"role":"user","content":"你好"}],"budget_usd":100,"budget_period":"month","max_tokens":256}
+JSON
+```
+
+#### 效果演示：all 与 day 的周期窗口对比
+
+以下命令向本地 SQLite（`data/metrics.db`）注入一条 **40 天前** 的历史成功花费（项目 `period-demo`，$0.01），再以 `budget_usd: 0.001` 分别用 `all` 和 `day` 请求同一模型：
+
+- `budget_period: "all"`：统计历史累计花费，`spent_usd = $0.01 > budget_usd` → 返回 `402 budget_exhausted`；
+- `budget_period: "day"`：40 天前的记录不在今日窗口内，`spent_usd = 0` → 返回 `200 OK`；
+- 把周期换成 `week` / `month` 同样会排除 40 天前的记录，返回 `200`。
+
+> 前提：网关已按「快速开始」启动（`http://127.0.0.1:8000`、默认 SQLite `data/metrics.db`、网关 Key `sk-gateway-dev`），并已配置 `DEEPSEEK_API_KEY`（示例显式请求 `deepseek-chat`，也可替换为已配置 Key 的模型）。如修改过 `GATEWAY_DB_PATH` / `GATEWAY_API_KEYS`，请同步替换下方脚本中的数据库路径与请求 Key。Bash 命令按 Git Bash（Windows）的虚拟环境路径 `.venv/Scripts/python` 编写，Linux / macOS 请改为 `.venv/bin/python`。
+
+**步骤 1：注入 40 天前的历史花费记录**
+
+Windows（PowerShell）：
+
+```powershell
+@'
+import sqlite3, time
+now = time.time()
+conn = sqlite3.connect("data/metrics.db")
+cur = conn.execute(
+    "INSERT OR REPLACE INTO usage_metrics (billing_id, trace_id, provider, model, user_id, project_id, endpoint, "
+    "prompt_tokens, completion_tokens, total_tokens, complete, estimated, latency_ms, ttft_ms, "
+    "cost_usd, attempts, fallback_used, stream, created_at) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    ("period-demo-seed", "period-demo-seed", "deepseek", "deepseek-chat", "anonymous", "period-demo",
+     "chat/completions", 100, 100, 200, 1, 0, 1.0, 0.0, 0.01, 1, 0, 0, now - 40 * 86400),
+)
+conn.commit()
+print(f"seeded: project=period-demo cost=$0.01 age_days=40 rows={cur.rowcount}")
+conn.close()
+'@ | .\.venv\Scripts\python.exe -
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+.venv/bin/python - <<'PY'
+import sqlite3, time
+now = time.time()
+conn = sqlite3.connect("data/metrics.db")
+cur = conn.execute(
+    "INSERT OR REPLACE INTO usage_metrics (billing_id, trace_id, provider, model, user_id, project_id, endpoint, "
+    "prompt_tokens, completion_tokens, total_tokens, complete, estimated, latency_ms, ttft_ms, "
+    "cost_usd, attempts, fallback_used, stream, created_at) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    ("period-demo-seed", "period-demo-seed", "deepseek", "deepseek-chat", "anonymous", "period-demo",
+     "chat/completions", 100, 100, 200, 1, 0, 1.0, 0.0, 0.01, 1, 0, 0, now - 40 * 86400),
+)
+conn.commit()
+print(f"seeded: project=period-demo cost=$0.01 age_days=40 rows={cur.rowcount}")
+conn.close()
+PY
+```
+
+执行成功会打印一行确认信息 `seeded: project=period-demo cost=$0.01 age_days=40 rows=1`。该脚本只做本地 SQLite 写入，除了这行确认信息外没有其他输出；随后步骤 2 返回 `402 budget_exhausted` 即证明历史花费已生效。
+
+**步骤 2：`budget_period: all`（历史累计）→ 402 预算耗尽**
+
+Windows（PowerShell）：
+
+```powershell
+$json = '{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}],"project":"period-demo","budget_usd":0.001,"budget_period":"all","max_tokens":32}'
+[System.IO.File]::WriteAllText("$env:TEMP\req-all.json", $json, (New-Object System.Text.UTF8Encoding($false)))
+
+curl.exe -sS -i -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-dev" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req-all.json"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS -i -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-gateway-dev" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}],"project":"period-demo","budget_usd":0.001,"budget_period":"all","max_tokens":32}
+JSON
+```
+
+预期响应（状态行 `HTTP/1.1 402 Payment Required`，响应体摘录）：
+
+```json
+{"error":{"code":"budget_exhausted","message":"Budget exhausted: spent=$0.010000, budget=$0.001000, no candidate fits estimated max cost (prompt_est=1, completion_est=32)","type":"budget","trace_id":""}}
+```
+
+> 说明：这里的 `402` 是**预期结果**（证明 `all` 把 40 天前的 $0.01 计入了历史累计，`spent=$0.01 > budget=$0.001`），不是服务或代码故障，无需修复。若希望该请求成功，可继续执行步骤 3（`day` 窗口会排除 40 天前的记录），或把 `budget_usd` 提高到大于 `$0.01 + 本次预估最大成本`（如 `0.02`），或先执行步骤 4 清理演示数据。
+
+**步骤 3：`budget_period: day`（仅今日）→ 200 成功**
+
+Windows（PowerShell）：
+
+```powershell
+$json = '{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}],"project":"period-demo","budget_usd":0.001,"budget_period":"day","max_tokens":32}'
+[System.IO.File]::WriteAllText("$env:TEMP\req-day.json", $json, (New-Object System.Text.UTF8Encoding($false)))
+
+curl.exe -sS -i -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-dev" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req-day.json"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS -i -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-gateway-dev" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}],"project":"period-demo","budget_usd":0.001,"budget_period":"day","max_tokens":32}
+JSON
+```
+
+预期响应：`HTTP/1.1 200 OK`，响应体为正常 `chat.completion`；本次请求的 trace 中同时固化 `"budget_period":"day"`（可通过 `GET /v1/admin/traces` 或 `cli.gateway_cli traces` 查看）。
+
+**步骤 4（可选）：清理演示数据**
+
+Windows（PowerShell）：
+
+```powershell
+@'
+import sqlite3
+conn = sqlite3.connect("data/metrics.db")
+conn.execute("DELETE FROM usage_metrics WHERE project_id = 'period-demo'")
+conn.execute("DELETE FROM traces WHERE project_id = 'period-demo'")
+conn.execute("DELETE FROM error_log WHERE trace_id LIKE 'period-demo-%'")
+conn.commit()
+conn.close()
+'@ | .\.venv\Scripts\python.exe -
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+.venv/bin/python - <<'PY'
+import sqlite3
+conn = sqlite3.connect("data/metrics.db")
+conn.execute("DELETE FROM usage_metrics WHERE project_id = 'period-demo'")
+conn.execute("DELETE FROM traces WHERE project_id = 'period-demo'")
+conn.execute("DELETE FROM error_log WHERE trace_id LIKE 'period-demo-%'")
+conn.commit()
+conn.close()
+PY
+```
+
+> 说明：步骤 3 成功后会在当日 `usage_metrics` 留下项目 `period-demo` 的极小成本记录，并在按 provider/model 聚合的 `daily_aggregates` 中累加一次；清理脚本只删除 `period-demo` 的明细与 trace，不影响其他项目数据。
+
+#### 判定流程与排查
+
+- **路由前判定**：统计项目在当前周期窗口内的真实花费 `spent_usd`，再按 `max_tokens`（缺省 2048）预估候选最大成本；`spent_usd + 预估最大成本 > budget_usd` 的候选被剔除，全部不满足返回 `402 budget_exhausted`（无可用模型等可用性问题仍优先返回 `503 model_unavailable`）。
+- **成本口径**：只统计成功且非估算的请求（`estimated` 行成本为 0）；失败请求的潜在花费只进入观察表，不参与预算累计，详见「成本口径：预算只统计成功请求」。
+- **事后观测**：若单次实际成本超过生效的 `budget_usd`，请求仍成功返回，并在 trace 的 `budget_exceeded` 标记；`GET /v1/admin/traces` 返回的 `payload` 中同时包含 `budget_period` 供核对。
+- **常见错误**：`budget_period` 传非法值（如 `"year"`）返回 `400 invalid_request`；窗口内预算不足返回 `402 budget_exhausted`；绑定配置的 `budget_period` 非法会导致配置加载失败（热更新保留旧配置，首次加载拒绝启动）。
+
 ### 结构化输出与 Prompt 注入防护
 
 - 按 Provider 能力降级 `response_format`：`json_schema` 原样透传；`json_object` 追加 JSON 提示词并注入完整 schema；`none` 由适配器用提示约束兜底。
-- 本地 validator 是唯一校验权威：先严格解析，失败后尝试提取平衡的 `{...}` / `[...]` 块自动修复；仍失败则重试 / fallback。
+- 本地 validator 是唯一校验权威：先严格解析，失败后尝试提取平衡的 `{...}` / `[...]` 块自动修复；校验通过后非流式响应 `content`（含 `buffer_until_valid` 缓冲模式下发内容）均回写为重新序列化的规范 JSON；仍失败则重试 / fallback。
 - 流式默认事后校验；请求设置 `buffer_until_valid: true` 时，改用非流式上游调用，校验/修复通过后才一次性下发 SSE。
 - 上游对 `response_format` 返回 400 时，去掉该参数并补充 JSON 提示词重试一次；该降级**不消耗重试 attempt**，且每个候选最多降级一次（非流式/流式一致）。
 - schema 校验器按 LRU 缓存（上限 256），防止恶意唯一 schema 撑爆内存。
@@ -696,6 +1110,168 @@ curl -X DELETE http://127.0.0.1:8000/v1/templates/tpl-greet -H "Authorization: B
 
 失败请求的最终 provider/model 会同时写入 `traces`、`error_log`（含 model 列）与 `daily_aggregates.errors`。这里的“失败”指**进入候选链后的终态失败**（上游错误 / 部分输出后失败）；限流、参数校验等请求前置拒绝不会写入这三处，客户端取消也不计入。
 
+#### 请求内阶段 span（轻量）
+
+为定位单请求内部耗时，网关在请求内采集轻量阶段 span，随请求终态一次性写入 `traces.payload.runtime.spans`（仍复用现有 `traces` 表与单行终态模型：不新增表、不修改表结构、不逐阶段写库）：
+
+- 字段：`span_id`、`parent_span_id`、`name`、`start_ms`（相对请求入口起点）、`duration_ms`、`status`（`ok` / `error` / `cancelled`）、`attributes`（仅 `provider` / `model` / `attempt` / `backoff_ms` / `valid` / `error_code` 等标量元数据）。
+- 覆盖阶段：`auth`（鉴权 + Key 绑定）、`rate_limit`、`prompt_injection`、`template_render`、`budget_query`、`route`、`rate_limit_model`、`upstream_attempt`（每次上游尝试，含 `rf_degraded` / `stream`）、`retry_backoff`（退避等待及 `backoff_ms`）、`structured_validation`（非流式逐次校验 / 流式收尾校验；成功时记录 `valid` 与 `repaired`）、`persist_usage`。
+- **观测旁路**：span 采集/快照异常不影响主请求；不参与计费、错误率统计、路由/重试/熔断/预算决策；不记录 prompt/response 原文、请求头、API Key 或异常 message（失败时只记录 `error_code`）。
+- 与现有 trace 一致，span 只在请求终态 trace 落库时一并写入；未生成 trace 的前置拒绝（如鉴权/限流直接失败）不会产生 span 记录。
+- 查看方式：`GET /v1/admin/traces` 返回的 `payload.spans` 或 `python -m cli.gateway_cli traces` 输出；单条示例：
+
+```json
+{
+  "span_id": "s5",
+  "parent_span_id": null,
+  "name": "upstream_attempt",
+  "start_ms": 12.4,
+  "duration_ms": 321.8,
+  "status": "ok",
+  "attributes": {
+    "provider": "deepseek",
+    "model": "deepseek-chat",
+    "attempt": 1,
+    "rf_degraded": false,
+    "stream": false
+  }
+}
+```
+
+##### 查看 `payload.spans`
+
+`spans` 存在 `traces.payload` 这个 JSON 字符串里：`payload` 顶层是 runtime 字段（`status`、`provider`、`model`、`budget_period`、`latency_ms` 等），`spans` 是其中的数组（旧 trace 或无 span 时可能没有该键，应按空列表处理）。三种查看方式：
+
+1. **管理 HTTP 端点**（需 Bearer 鉴权；返回的 `items[].payload` 仍是 JSON 字符串）：
+
+Windows（PowerShell）：
+
+```powershell
+curl.exe -sS "http://127.0.0.1:8000/v1/admin/traces?limit=5" `
+  -H "Authorization: Bearer sk-gateway-dev"
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+curl -sS "http://localhost:8000/v1/admin/traces?limit=5" \
+  -H "Authorization: Bearer sk-gateway-dev"
+```
+
+2. **运维 CLI**（直接读 SQLite，输出 JSON 行，`payload` 同样是字符串）：
+
+Windows（PowerShell）：
+
+```powershell
+.\.venv\Scripts\python.exe -m cli.gateway_cli traces --limit 5
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+.venv/bin/python -m cli.gateway_cli traces --limit 5
+```
+
+3. **直接查 SQLite**（`data/metrics.db` 的 `traces` 表，`payload` 列为 JSON 文本）。
+
+> 解析要点：HTTP / CLI 返回的 `payload` 是**字符串**，需要先 `json.loads(item["payload"])` 得到 runtime 字典，再取 `payload.get("spans", [])`；单条 span 中的 `start_ms` 相对请求入口起点（不是 Unix 时间戳），`parent_span_id` 指向父 span（例如 `structured_validation` 嵌套在对应的 `upstream_attempt` 下），`status` 取 `ok` / `error` / `cancelled`，`attributes` 仅含标量元数据。相邻 span 之间可能存在未覆盖的微小间隙（如响应序列化），`start_ms` / `duration_ms` 数值随请求不同。
+
+##### 解析示例：打印阶段时间线
+
+下面的脚本读取 `data/metrics.db` 最近 5 条 trace，解析 `payload.spans` 并按 `start_ms` 打印阶段时间线（无 span 的旧 trace 会显示 `spans=0`；先发起一次成功的对话请求即可产生带 span 的记录）：
+
+Windows（PowerShell）：
+
+```powershell
+@'
+import json, sqlite3
+
+conn = sqlite3.connect("data/metrics.db")
+rows = conn.execute(
+    "SELECT trace_id, status, payload FROM traces ORDER BY created_at DESC LIMIT 5"
+).fetchall()
+conn.close()
+
+for trace_id, status, raw in rows:
+    payload = json.loads(raw) if isinstance(raw, str) and raw else {}
+    spans = payload.get("spans") or []
+    print(f"trace={trace_id} status={payload.get('status', status)} spans={len(spans)}")
+    for sp in sorted(spans, key=lambda s: s.get("start_ms", 0.0)):
+        attrs = " ".join(f"{k}={v}" for k, v in (sp.get("attributes") or {}).items())
+        parent = f" parent={sp['parent_span_id']}" if sp.get("parent_span_id") else ""
+        line = (
+            f"  [{sp.get('start_ms', 0.0):8.1f}ms +{sp.get('duration_ms', 0.0):7.1f}ms] "
+            f"{sp.get('name', '-'):<22} {sp.get('status', '-'):<9} {attrs}{parent}"
+        )
+        print(line.rstrip())
+'@ | .\.venv\Scripts\python.exe -
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+.venv/bin/python - <<'PY'
+import json, sqlite3
+
+conn = sqlite3.connect("data/metrics.db")
+rows = conn.execute(
+    "SELECT trace_id, status, payload FROM traces ORDER BY created_at DESC LIMIT 5"
+).fetchall()
+conn.close()
+
+for trace_id, status, raw in rows:
+    payload = json.loads(raw) if isinstance(raw, str) and raw else {}
+    spans = payload.get("spans") or []
+    print(f"trace={trace_id} status={payload.get('status', status)} spans={len(spans)}")
+    for sp in sorted(spans, key=lambda s: s.get("start_ms", 0.0)):
+        attrs = " ".join(f"{k}={v}" for k, v in (sp.get("attributes") or {}).items())
+        parent = f" parent={sp['parent_span_id']}" if sp.get("parent_span_id") else ""
+        line = (
+            f"  [{sp.get('start_ms', 0.0):8.1f}ms +{sp.get('duration_ms', 0.0):7.1f}ms] "
+            f"{sp.get('name', '-'):<22} {sp.get('status', '-'):<9} {attrs}{parent}"
+        )
+        print(line.rstrip())
+PY
+```
+
+输出示例（数值与阶段集合随请求不同）：
+
+```text
+trace=spans-demo status=success spans=6
+  [     0.1ms +    0.1ms] auth                   ok
+  [     0.2ms +    0.1ms] rate_limit             ok        allowed=True
+  [     0.4ms +    0.1ms] prompt_injection       ok
+  [     0.6ms +    0.1ms] route                  ok        candidate_count=1
+  [     0.8ms +  312.4ms] upstream_attempt       ok        provider=deepseek model=deepseek-chat attempt=1 rf_degraded=False stream=False
+  [   314.0ms +    0.8ms] persist_usage          ok        stream=False estimated=False
+```
+
+若数据来自 HTTP 接口或 CLI，解析方式相同，只是入口先解一层字符串：
+
+```python
+import json
+
+# data 为 GET /v1/admin/traces 的响应 JSON（或逐行 json.loads 的 CLI 输出）
+item = data["items"][0]
+payload = json.loads(item["payload"]) if isinstance(item["payload"], str) else item["payload"]
+spans = payload.get("spans", [])
+for sp in sorted(spans, key=lambda s: s["start_ms"]):
+    print(sp["name"], sp["start_ms"], sp["duration_ms"], sp["status"], sp["attributes"])
+```
+
+按阶段汇总平均/最慢耗时的解析片段（基于上面的 `spans`）：
+
+```python
+from collections import defaultdict
+
+by_name = defaultdict(list)
+for sp in spans:
+    by_name[sp["name"]].append(sp["duration_ms"])
+
+for name, durations in sorted(by_name.items(), key=lambda kv: -max(kv[1])):
+    print(f"{name:<22} count={len(durations)} max={max(durations):.1f}ms avg={sum(durations)/len(durations):.1f}ms")
+```
+
 ## 错误码
 
 | HTTP | `code` | 场景 |
@@ -706,12 +1282,15 @@ curl -X DELETE http://127.0.0.1:8000/v1/templates/tpl-greet -H "Authorization: B
 | 401 | `invalid_auth` | 网关 Key 不在准入名单 |
 | 402 | `budget_exhausted` | 预算不足，无候选可承接 |
 | 404 | `not_found` | 模板不存在 |
-| 429 | `rate_limit_exceeded` | 任一层限流触发 |
-| 502 | `upstream_error` | 上游错误且重试/降级均失败 |
+| 429 | `rate_limit_exceeded` | 网关任一层限流触发 |
+| 429 | `upstream_error` | 上游限流（429）且重试/降级均失败；保留上游 `retry_after` |
+| 502 | `upstream_error` | 上游 5xx（500/502/503/504）或 401/403，且重试/降级均失败（统一映射 502） |
 | 502 | `structured_output_failed` | 上游 200 但结构校验失败 |
 | 503 | `model_unavailable` | 无可用候选（Key/熔断/显式模型不可用） |
-| 504 | `upstream_timeout` | 上游超时 |
+| 504 | `upstream_timeout` | 上游超时（连接/读取超时，非上游返回的 504 状态码） |
 | 500 | `internal_error` | 未预期异常 |
+
+> **上游错误状态映射**：上游 5xx（500/502/503/504）与 401/403 对外统一为 `502 upstream_error`（message 保留原始上游状态与摘要；鉴权失败不泄漏上游细节）；上游 429 保留 `429` 与 `retry_after`（`code=upstream_error`，与网关自身限流的 `rate_limit_exceeded` 按 `code` 区分）；上游 400/404/408/422/425 保留原状态码且 `code=upstream_error`。
 
 ## 可观测性与健康检查
 
@@ -738,7 +1317,8 @@ curl -sS http://localhost:8000/metrics
 | 指标 | 类型 | 含义 |
 |---|---|---|
 | `llm_gateway_requests_total{endpoint,status}` | counter | 请求量；`status` 为 `success` 或错误码（如 `rate_limit_exceeded`） |
-| `llm_gateway_request_duration_seconds_sum/_count{endpoint}` | summary | 处理耗时；流式请求记录「直到响应开始」的耗时 |
+| `llm_gateway_request_duration_seconds_sum/_count{endpoint}` | summary | 处理耗时；流式请求记录「直到响应开始」的耗时（保留原有指标不变） |
+| `llm_gateway_request_latency_seconds_bucket{endpoint,le}` / `_sum` / `_count` | histogram | 处理耗时直方图（独立指标名，避免与既有 summary 同名类型冲突）；供 Prometheus `histogram_quantile` 计算 P95；桶边界：0.005 / 0.01 / 0.025 / 0.05 / 0.1 / 0.25 / 0.5 / 1 / 2.5 / 5 / 10 / `+Inf` 秒 |
 | `llm_gateway_rate_limit_rejected_total` | counter | 被限流拒绝的请求数 |
 | `llm_gateway_upstream_attempts_total` | counter | 上游调用尝试次数（含重试与降级） |
 | `llm_gateway_config_version` | gauge | 当前生效的配置版本号 |
@@ -746,6 +1326,17 @@ curl -sS http://localhost:8000/metrics
 | `llm_gateway_build_info{version}` | gauge | 构建版本（恒为 1） |
 
 > 指标为**每进程视角**：多 worker 部署时各 worker 独立计数，`/metrics` 每次只命中单个 worker；跨进程的精确历史数据仍以 SQLite（`usage_metrics` / `daily_aggregates`）与 CLI 为准。
+
+**延迟直方图（可选接入 Prometheus/Grafana）**：如需在 Prometheus 侧直接看 P95，可使用新增的 `llm_gateway_request_latency_seconds` histogram，而原有 `llm_gateway_request_duration_seconds` summary 保持原名与类型不变，避免同名指标冲突。示例 PromQL：
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(llm_gateway_request_latency_seconds_bucket{endpoint="chat/completions"}[5m]))
+)
+```
+
+> 直方图与其它 `/metrics` 指标一样是**每进程视角**；多 worker 场景由 Prometheus 按 `le` 聚合各 worker 指标。需要跨进程精确 P95/运营结果时，使用 `/v1/admin/outcomes` 或 `cli.gateway_cli outcomes`（基于 SQLite `usage_metrics.latency_ms` 计算）。
 
 ### 指标只读查询端点（`/v1/admin`）
 
@@ -756,6 +1347,7 @@ curl -sS http://localhost:8000/metrics
 | `GET /v1/admin/summary` | 累计概览（请求数 / token / 成本 / 平均时延 / 错误数）；支持按 provider/model 分组 | `group_by=provider\|model\|provider_model`、`days`(0~365，0=全量) |
 | `GET /v1/admin/traces` | 最近追踪记录（不含 prompt/response 原文） | `limit`(1~200，默认 20)、`status`(success/error/partial_failed/cancelled)、`provider`、`model`、`days`(0~365) |
 | `GET /v1/admin/daily` | 按天聚合的用量与成本 | `days`(1~90，默认 7)、`provider`、`model` |
+| `GET /v1/admin/outcomes` | 上线运营结果指标：P95/P50/P99 延迟、流式 TTFT P95、fallback 汇总、日调用、成本均值与 provider/model 明细 | `days`(1~365，默认 30)、`provider`、`model` |
 
 **为什么 traces 不做 group-by**：`traces` 是请求明细表，`group-by` 会丢失 `trace_id`/`status` 等行级信息，并与 summary 的聚合职责重复。因此 `traces` 只提供 `provider/model/status/days` 过滤；按 provider/model 的 token、成本、错误率聚合统一走 `summary`，按天的时间序列走 `daily`。
 
@@ -764,7 +1356,19 @@ curl -sS http://localhost:8000/v1/admin/summary -H "Authorization: Bearer sk-gat
 curl -sS "http://localhost:8000/v1/admin/summary?group_by=provider_model&days=30" -H "Authorization: Bearer sk-gateway-dev"
 curl -sS "http://localhost:8000/v1/admin/traces?limit=10&status=error&provider=ok&model=ok&days=7" -H "Authorization: Bearer sk-gateway-dev"
 curl -sS "http://localhost:8000/v1/admin/daily?days=7&provider=ok&model=ok" -H "Authorization: Bearer sk-gateway-dev"
+curl -sS "http://localhost:8000/v1/admin/outcomes?days=30" -H "Authorization: Bearer sk-gateway-dev"
 ```
+
+`outcomes` 端点（只读，新增于 `app/storage/metrics_store.py::query_outcomes`，不新增表、不修改既有写入/接口）用于上线运营结果指标：
+
+- `period`：`days`、`requests`（成功用量行数）、`errors`（`error_log` 终态失败数）、`total_requests = requests + errors`、`error_rate`。
+- `traffic`：`avg_qps = requests / (days * 86400)`（窗口平均值，仅用于运行期参考；容量压测仍需单独脚本）；`daily_requests` 按网关本地自然日统计 `requests / errors / total_requests / fallback_requests / cost_usd`。
+- `fallback`：`fallback_requests`（`usage_metrics.fallback_used=1` 的成功请求数）与 `fallback_rate = fallback_requests / requests`。
+- `latency`：`avg_latency_ms`、`p50_latency_ms`、`p95_latency_ms`、`p99_latency_ms`（成功请求样本）；`avg_ttft_ms`、`p95_ttft_ms`（仅 `stream=1` 样本）。分位采用 nearest-rank（第 `ceil(n*p)` 个样本），无样本时 P 分位返回 `null`、均值为 `0.0`。
+- `cost`：`total_cost_usd` 与 `avg_cost_per_request_usd = total_cost_usd / requests`（与 `summary` 一致，`estimated` 行成本为 0 但仍计入 `requests`）。
+- `breakdown`：按 `provider/model` 合并成功用量与终态错误，含 `requests / errors / total_requests / error_rate / fallback_requests / fallback_rate / avg_latency_ms / cost_usd / avg_cost_per_request_usd`；仅有失败的组也会出现（`requests=0, errors>0`）。
+- `days` 允许 1~365（默认 30），`provider` / `model` 可选过滤；非法参数返回 `400 invalid_request`，未鉴权返回 `401`。现有 `summary` / `traces` / `daily` 的返回结构与 CLI 默认输出保持不变。
+- 成本基线对比（A% 降本）由 CLI 的 `outcomes --snapshot` / `outcomes --compare` 完成（只读查询、不新增表、不写库），见「CLI 运维 → 用量 / 追踪 / 熔断查询」。
 
 `summary` 不传 `group_by` 时返回扁平 totals 结构（在原字段基础上新增 `days / total_requests / error_rate`）；传 `group_by` 时返回 `{group_by, days, totals, items}`，`items` 含 `requests / total_requests / errors / error_rate / prompt_tokens / completion_tokens / total_tokens / cost_usd / avg_latency_ms / avg_ttft_ms / estimated_requests / estimated_tokens / stream_requests / fallback_requests`。估算行的 `cost_usd` 为 0，核对成本时应结合 `estimated_*` 字段排除估算用量。
 
@@ -779,6 +1383,157 @@ curl -sS "http://localhost:8000/v1/admin/daily?days=7&provider=ok&model=ok" -H "
 - 缺 Key（`config_missing`）会计入 provider 终态错误率；如需把配置问题与 provider 故障分开，需要另加配置错误维度。
 
 超出上限的参数（如 `limit=99999`）会直接返回 `400 invalid_request`，不做静默截断。
+
+### 压测脚本（QPS / 并发 / P95）
+
+`scripts/benchmark.py` 用于产出可复现的压测报告，补齐上线运营结果指标中“支撑 X QPS / P95”的证据。脚本独立运行，不进入网关运行路径、不作为默认 pytest 用例，不新增运行时依赖（仅使用已有 `httpx` / `uvicorn` / `fastapi` / `pyyaml`）。
+
+**推荐：自包含 mock 模式**（无需提前启动网关、不消耗真实 Provider Key/费用）
+
+脚本启动本地 mock 上游 + 临时网关（临时配置/SQLite、1 个 worker、自动调高 `rate_limit` 并提高熔断阈值，压测结束自动清理并恢复环境变量，不读写现有 `data/metrics.db`）：
+
+Windows（PowerShell）：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark.py --mock --concurrency 200 --duration 60 --rate 100 --output benchmark-report-mock.json
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+.venv/bin/python scripts/benchmark.py --mock --concurrency 200 --duration 60 --rate 100 --output benchmark-report-mock.json
+```
+
+> 上例目标为 100 QPS / 200 并发 / 60s；`--rate` 为恒定目标 QPS，省略或为 `0` 时按 `--concurrency` 闭环不限速测最大吞吐。
+
+**外部模式：压测已运行的真实网关**
+
+Windows（PowerShell）：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark.py --url http://127.0.0.1:8000 --api-key sk-gateway-dev --model deepseek-chat --concurrency 200 --duration 60 --rate 100 --gateway-workers 4 --output benchmark-report-dev.json
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+.venv/bin/python scripts/benchmark.py --url http://127.0.0.1:8000 --api-key sk-gateway-dev --model deepseek-chat --concurrency 200 --duration 60 --rate 100 --gateway-workers 4 --output benchmark-report-dev.json
+```
+
+注意：
+- 外部模式端到端延迟包含真实上游推理耗时，且会产生真实调用费用；如需测网关自身容量/开销，优先用 mock 模式，或选择低延迟/低成本模型。
+- 网关默认 `rate_limit.per_model=10`、`per_endpoint=100` 会先触发 `429`；做容量压测前请调高被测实例的 `rate_limit`（mock 模式已自动调高）。报告中的 `429`、`error_rate` 可用来确认是否撞到限流。
+- `--gateway-workers` 仅写入报告环境信息，不会修改网关配置。
+
+**参数说明**
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--url` | `http://127.0.0.1:8000` | 外部模式网关地址 |
+| `--api-key` | 外部：`sk-gateway-dev`；mock：内置本地 Key | 网关准入 Key |
+| `--model` | mock：`bench-model`；外部：省略=自动选路 | 请求模型 |
+| `--concurrency` | 200 | 并发 worker 数 / 最大在途请求数 |
+| `--duration` | 60 | 压测持续时间（秒） |
+| `--rate` | 0 | 目标恒定 QPS；`0`=闭环不限速、测最大吞吐 |
+| `--timeout` | 30 | 单请求超时（秒） |
+| `--max-tokens` | 32 | 请求 `max_tokens` |
+| `--output` | 无 | JSON 报告输出路径；省略则打印到 stdout |
+| `--mock` | 关 | 自包含模式：启动本地 mock 上游 + 网关（临时配置/SQLite） |
+| `--mock-upstream-delay-ms` | 0 | mock 模式给上游注入的固定延迟毫秒（模拟慢供应商） |
+| `--gateway-workers` | 无 | 外部模式部署 worker 数（仅写入报告元数据） |
+
+**报告结构**（`--output` 写 JSON 并打印摘要；未指定 `--output` 则直接输出 JSON）：
+
+```json
+{
+  "environment": {
+    "generated_at": "2026-12-21T04:25:26+00:00",
+    "python": "3.14.x", "platform": "Windows-...", "cpu_count": 16,
+    "git_commit": "abc1234", "gateway_mode": "mock",
+    "gateway_url": "http://127.0.0.1:62190",
+    "gateway_workers": 1, "mock_upstream_delay_ms": 0.0
+  },
+  "config": {
+    "url": "http://127.0.0.1:62190", "model": "bench-model",
+    "concurrency": 200, "duration_s": 60.0, "target_rate_qps": 100.0,
+    "timeout_s": 30.0, "max_tokens": 32
+  },
+  "summary": {
+    "elapsed_s": 60.01, "total_requests": 6000, "success_requests": 6000,
+    "errors": 0, "error_rate": 0.0, "achieved_qps": 99.98, "success_qps": 99.98
+  },
+  "latency_ms": {"avg": 12.3, "p50": 11.2, "p95": 20.5, "p99": 25.1, "max": 30.2},
+  "status_counts": {"200": 6000},
+  "errors_by_type": {}
+}
+```
+
+统计口径：
+- `achieved_qps = total_requests / elapsed_s`，`success_qps = success_requests / elapsed_s`；
+- `latency_ms` 为成功请求（HTTP 200）的端到端延迟（客户端发出到收到完整响应），`p50/p95/p99` 采用 nearest-rank；无成功样本时为 `null`；
+- 非 200 响应与超时/网络异常计入 `errors` 与 `error_rate`，细分在 `status_counts` / `errors_by_type`；`elapsed_s` 为实际压测耗时（含收尾中的在途请求）；
+- mock 模式报告不含 API Key，不读写生产/本地 `data/metrics.db`；`--output` 报告用于留存“X QPS / 并发 / P95”的压测证据，运行期真实运营结果仍由 `/v1/admin/outcomes` 或 `cli.gateway_cli outcomes` 提供。
+
+### 一键功能验收脚本（`scripts/verify.py` / `scripts/verify.sh`）
+
+`scripts/verify.py` 用一条命令跑完 7 项功能检查并打印 `[PASS]/[FAIL]/[SKIP]` 与汇总，全部通过时退出码为 `0`（有 FAIL 为 `1`，外部模式网关不可达为 `2`）。不进入网关运行路径，不新增运行时依赖。
+
+检查项：
+
+| 检查项 | 验证内容 |
+|---|---|
+| `nonstream` | 非流式对话：200、`object=chat.completion`、`content` 非空 |
+| `sse` | SSE 流式：收到 `delta.content` chunk 且以 `data: [DONE]` 结束 |
+| `json_schema` | 结构化输出：`response_format=json_schema` 响应可 `json.loads` 且含必需字段（mock 用带前后缀的 `jsonprefix` 模型验证修复回写去除了前后缀） |
+| `template_version` | 创建 v1/v2 两版模板，按 `template_version=1` 渲染与对话，确认命中 v1 而非最新 v2 |
+| `admin_summary` | `/v1/admin/summary` 扁平结构与 `group_by=provider_model` 分组查询 |
+| `rate_limit_429` | 连续请求触发 `429 rate_limit_exceeded`（mock 模型桶容量 5，先放行后限流） |
+| `retry_fallback` | 故障注入：候选链首模型上游 500，经重试后 fallback 到成功候选（校验上游实际请求序列） |
+
+**推荐：自包含 mock 模式（默认）** —— 无需提前启动网关，不消耗真实 Provider Key/费用。脚本启动本地 mock 上游 + 临时网关（临时配置/SQLite，独立限流/熔断参数，注入 `verify-fail → verify-ok` 任务链），结束时清理并恢复环境变量，不读写现有 `data/metrics.db`。
+
+Windows（PowerShell）：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\verify.py --mock
+```
+
+Git Bash / Linux / macOS：
+
+```bash
+bash scripts/verify.sh --mock          # 自动定位 .venv 解释器并转发参数
+.venv/Scripts/python scripts/verify.py --mock   # Windows Git Bash
+.venv/bin/python scripts/verify.py --mock       # Linux / macOS
+```
+
+预期输出（7 项全部 PASS）：
+
+```text
+LLM Gateway 验收（mode=mock, url=http://127.0.0.1:xxxxx）
+[PASS] nonstream        model=verify-ok status=200 content='Hello world' (16ms)
+[PASS] sse              chunks=3 events=5 以 [DONE] 结束 (7ms)
+[PASS] json_schema      model=verify-json content 为合法 JSON，intent='greeting' (4ms)
+[PASS] template_version 模板 verify-tpl-xxxxxxxx 保留 v1/v2 历史，chat 指定 template_version=1 命中 v1 渲染结果 (12ms)
+[PASS] admin_summary    requests=4 total_requests=4 total_tokens=68 providers=1 grouped_items=2 (3ms)
+[PASS] rate_limit_429   model=verify-limited 放行 5 次后第 6 次返回 429 rate_limit_exceeded (18ms)
+[PASS] retry_fallback   故障候选重试 2 次后 fallback 成功，响应 model=verify-ok (27ms)
+汇总: PASS=7 FAIL=0 SKIP=0（共 7 项）
+```
+
+**外部模式：验证已运行的网关**
+
+```powershell
+.\.venv\Scripts\python.exe scripts\verify.py --url http://127.0.0.1:8000 --api-key sk-gateway-dev --model deepseek-chat
+```
+
+```bash
+.venv/Scripts/python scripts/verify.py --url http://127.0.0.1:8000 --api-key sk-gateway-dev --model deepseek-chat
+```
+
+- 前 5 项（`nonstream` / `sse` / `json_schema` / `template_version` / `admin_summary`）直接可用；`--model` 省略时由网关自动选路。
+- `rate_limit_429` 需额外传 `--rate-limit-model <模型名>`，且该网关已配置足够低的 `rate_limit.per_model`；否则标记 `SKIP`。
+- `retry_fallback` 需额外传 `--fault-task-type <任务类型>`，且该网关 `task_routing` 已配置“失败候选 → 成功候选”的有序链；否则标记 `SKIP`。
+- 如需确定性覆盖全部 7 项（含 429 与故障注入），请使用默认的 mock 模式。
 
 ### 客户端 IP 与反向代理（X-Forwarded-For）
 
@@ -796,7 +1551,7 @@ server:
 
 ### 成本口径：预算只统计成功请求（观察表）
 
-**预算判定与日报成本只统计成功请求。** 失败请求的上游花费可能已经产生（超时、200 但结构校验失败），但不进入 `usage_metrics`，因此 `query_spent_usd` 与 `daily_aggregates` 的成本列会**系统性偏低**。为在不改变计费行为的前提下量化这一偏差，网关额外维护观察表。
+**预算判定与日报成本只统计成功请求。** 失败请求的上游花费可能已经产生（超时、200 但结构校验失败），但不进入 `usage_metrics`，因此 `query_spent_usd`（含 `budget_period` 周期窗口查询）与 `daily_aggregates` 的成本列会**系统性偏低**。为在不改变计费行为的前提下量化这一偏差，网关额外维护观察表。
 
 | 数据源 | 统计范围 | 是否参与预算 |
 |---|---|---|
@@ -881,20 +1636,99 @@ SELECT
 .\.venv\Scripts\python.exe -m cli.gateway_cli summary --group-by provider_model --days 30
 .\.venv\Scripts\python.exe -m cli.gateway_cli daily --days 7 --provider ok --model ok
 .\.venv\Scripts\python.exe -m cli.gateway_cli traces --status error --provider ok --model ok --days 7
+.\.venv\Scripts\python.exe -m cli.gateway_cli outcomes --days 30
+.\.venv\Scripts\python.exe -m cli.gateway_cli outcomes --days 30 --json
 .\.venv\Scripts\python.exe -m cli.gateway_cli circuit
 ```
 
 **Linux / macOS（Bash）：**
 
 ```bash
-.venv/Scripts/python -m cli.gateway_cli summary
-.venv/Scripts/python -m cli.gateway_cli summary --group-by provider_model --days 30
-.venv/Scripts/python -m cli.gateway_cli daily --days 7 --provider ok --model ok
-.venv/Scripts/python -m cli.gateway_cli traces --status error --provider ok --model ok --days 7
-.venv/Scripts/python -m cli.gateway_cli circuit
+.venv/bin/python -m cli.gateway_cli summary
+.venv/bin/python -m cli.gateway_cli summary --group-by provider_model --days 30
+.venv/bin/python -m cli.gateway_cli daily --days 7 --provider ok --model ok
+.venv/bin/python -m cli.gateway_cli traces --status error --provider ok --model ok --days 7
+.venv/bin/python -m cli.gateway_cli outcomes --days 30
+.venv/bin/python -m cli.gateway_cli outcomes --days 30 --json
+.venv/bin/python -m cli.gateway_cli circuit
 ```
 
-CLI 还支持 `--db` 指定 SQLite 路径（默认 `data/metrics.db`）；`summary` 支持 `--group-by provider|model|provider_model` 与 `--days`，`traces` 支持 `--limit`、`--status`、`--provider`、`--model`、`--days`，`daily` 支持 `--days`、`--provider`、`--model`。
+CLI 还支持 `--db` 指定 SQLite 路径（默认 `data/metrics.db`）；`summary` 支持 `--group-by provider|model|provider_model` 与 `--days`，`traces` 支持 `--limit`、`--status`、`--provider`、`--model`、`--days`，`daily` 支持 `--days`、`--provider`、`--model`，`outcomes` 支持 `--days`(1~365，默认 30)、`--provider`、`--model`、`--json`，以及互斥的 `--snapshot PATH` / `--compare PATH`（基线快照与成本对比）。
+
+#### 成本基线对比（`outcomes --snapshot` / `--compare`）
+
+用于留存“模型调用成本下降 A%”的可复核证据。全程只读现有 SQLite，不新增表、不改变计费/预算/路由/错误口径；快照文件仅含聚合指标与查询元数据（`generated_at/days/provider/model/outcomes`），**不含 prompt/response 原文、请求头或 API Key**。
+
+**步骤 1：基线时保存快照**
+
+Windows（PowerShell）：
+
+```powershell
+.\.venv\Scripts\python.exe -m cli.gateway_cli outcomes --days 30 --snapshot baseline.json
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+.venv/bin/python -m cli.gateway_cli outcomes --days 30 --snapshot baseline.json
+```
+
+**步骤 2：上线/优化后对比**
+
+Windows（PowerShell）：
+
+```powershell
+.\.venv\Scripts\python.exe -m cli.gateway_cli outcomes --days 30 --compare baseline.json
+.\.venv\Scripts\python.exe -m cli.gateway_cli outcomes --days 30 --compare baseline.json --json
+```
+
+Linux / macOS / Git Bash：
+
+```bash
+.venv/bin/python -m cli.gateway_cli outcomes --days 30 --compare baseline.json
+.venv/bin/python -m cli.gateway_cli outcomes --days 30 --compare baseline.json --json
+```
+
+- `--snapshot` 与 `--compare` 互斥；`--snapshot` 保存当前窗口结果并照常输出 `outcomes` 报表（`--json` 时确认信息写到 stderr）；`--compare` 输出基线/当前/差异/降本百分比。
+- **A% 降本公式**：
+  `cost_reduction_pct = (baseline.avg_cost_per_request_usd - current.avg_cost_per_request_usd) / baseline.avg_cost_per_request_usd * 100`
+  正数表示降本、负数表示成本上升；基线单请求成本为 `0`/缺失或当前缺失时返回 `null`。采用“单请求平均成本”而非总成本，避免调用量变化干扰；仍需结合 `requests`、`delta` 与 `breakdown` 确认流量结构是否变化。
+- **对比 JSON 结构**：`baseline` / `current`（两期指标摘要）、`delta`（`current - baseline`）、`cost_reduction_pct`（A%）、`latency_reduction_pct`（按 P95 计算）、`breakdown`（按 `provider/model` 的请求数、成本、单请求成本与降本百分比）。
+
+```json
+{
+  "baseline": {
+    "path": "baseline.json", "generated_at": "2026-11-21T00:00:00+00:00",
+    "days": 30, "provider": null, "model": null,
+    "requests": 1000, "avg_cost_per_request_usd": 0.012,
+    "total_cost_usd": 12.0, "p95_latency_ms": 800.0
+  },
+  "current": {
+    "days": 30, "provider": null, "model": null,
+    "requests": 1200, "avg_cost_per_request_usd": 0.008,
+    "total_cost_usd": 9.6, "p95_latency_ms": 700.0
+  },
+  "delta": {
+    "requests": 200, "avg_cost_per_request_usd": -0.004,
+    "p95_latency_ms": -100.0
+  },
+  "cost_reduction_pct": 33.33,
+  "latency_reduction_pct": 12.5,
+  "breakdown": [
+    {
+      "provider": "deepseek", "model": "deepseek-chat",
+      "baseline_requests": 1000, "current_requests": 1200,
+      "baseline_cost_usd": 12.0, "current_cost_usd": 9.6,
+      "delta_cost_usd": -2.4,
+      "baseline_avg_cost_per_request_usd": 0.012,
+      "current_avg_cost_per_request_usd": 0.008,
+      "cost_reduction_pct": 33.33
+    }
+  ]
+}
+```
+
+快照文件结构为 `{"schema_version": 1, "generated_at": "...", "days": 30, "provider": null, "model": null, "outcomes": { ...完整 query_outcomes 结果... }}`；`--compare` 同时兼容直接保存的 `query_outcomes` 原始 JSON。基线加载失败或格式非法时输出 `error: ...` 到 stderr，不产生任何数据库写入。
 
 ### 模板管理（CLI）
 
@@ -921,10 +1755,10 @@ CLI 还支持 `--db` 指定 SQLite 路径（默认 `data/metrics.db`）；`summa
 **Linux / macOS（Bash）：**
 
 ```bash
-.venv/Scripts/python -m cli.gateway_cli templates list
-.venv/Scripts/python -m cli.gateway_cli templates get tpl-greet --version 1
-.venv/Scripts/python -m cli.gateway_cli templates upsert --id tpl-greet --name greet --content "你是{{role}}助手"
-.venv/Scripts/python -m cli.gateway_cli templates delete tpl-greet
+.venv/bin/python -m cli.gateway_cli templates list
+.venv/bin/python -m cli.gateway_cli templates get tpl-greet --version 1
+.venv/bin/python -m cli.gateway_cli templates upsert --id tpl-greet --name greet --content "你是{{role}}助手"
+.venv/bin/python -m cli.gateway_cli templates delete tpl-greet
 ```
 
 对应 HTTP 端点见「模板管理 HTTP 端点」。
@@ -941,11 +1775,20 @@ CLI 还支持 `--db` 指定 SQLite 路径（默认 `data/metrics.db`）；`summa
 .\.venv\Scripts\python.exe -m pytest tests -v
 ```
 
+```bash
+.venv/bin/python -m pytest tests -v
+```
+
 只运行某个文件 / 某个用例：
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests/test_api.py -v
 .\.venv\Scripts\python.exe -m pytest tests/test_rate_limiter.py::test_token_bucket_capacity -v
+```
+
+```bash
+.venv/bin/python -m pytest tests/test_api.py -v
+.venv/bin/python -m pytest tests/test_rate_limiter.py::test_token_bucket_capacity -v
 ```
 
 带覆盖率：
@@ -954,13 +1797,17 @@ CLI 还支持 `--db` 指定 SQLite 路径（默认 `data/metrics.db`）；`summa
 .\.venv\Scripts\python.exe -m pytest tests -v --cov=app --cov-report=term
 ```
 
+```bash
+.venv/bin/python -m pytest tests -v --cov=app --cov-report=term
+```
+
 ### CI 与容器化测试
 
 - **GitHub Actions**：仓库根 `.github/workflows/llm-gateway-tests.yml` 在 push/PR 命中 `ch1/llm-gateway/**` 时运行完整 `pytest tests`，并上传 JUnit 报告。workflow 使用 `permissions: contents: read` 与 `concurrency` 取消过期运行。
 - **docker-compose**：`docker compose --profile test run --rm tests` 使用 `docker/Dockerfile.test` 在容器内跑同一套测试；`profiles: ["test"]` 保证 `docker compose up` 不会误跑测试。
 - **分支保护**：`main` 已配置 required check `pytest`（UI 显示为 `llm-gateway-tests / pytest`），当前 `enforcement=non_admins`。当前规则主要约束 PR 合并，**没有启用 Require a pull request**，因此直接 push 仍取决于写权限；`non_admins` 表示管理员可 bypass 该检查。若要求 main 必须始终绿色，需把 enforcement 收紧到 everyone，并按需启用 Require a pull request（或使用 ruleset 限制直接推送）。
 - **边界**：push 的 path filter 关注 `ch1/llm-gateway/**` 和 workflow 自身；PR 只关注 `ch1/llm-gateway/**`。修改其它章节不会触发该 workflow。如果要求“每次 push 必跑”，删除 `push.paths`。
-- **验证结果**：GitHub Actions run 已通过；compose 容器内完整测试 **234 passed**。
+- **验证结果**：GitHub Actions run 已通过；compose 容器内完整测试 **314 passed**。
 
 ## 常见问题
 
@@ -988,6 +1835,8 @@ httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False)
 
 请求头中的网关 Key 不在 `GATEWAY_API_KEYS` / `gateway.yaml::api_keys` 名单内。确认 Key 与运行中的配置一致；修改环境变量后需重启服务。
 
+> 文档绑定示例中的 `sk-team-week-xxx` / `sk-team-month-xxx` 等是占位 Key，直接调用会返回 `401 invalid_auth`。本地验证请改用 `.env.example` 默认准入的 `sk-gateway-test`，并在 `config/gateway.yaml` 的 `api_keys` 中配置对应绑定；若设置了 `GATEWAY_API_KEYS`，新增的绑定 Key 也必须出现在该环境变量列表中（环境变量优先于 YAML 的准入名单）。
+
 ### 流式结构化输出校验失败能自动修复吗？
 
 不能。流式 delta 已逐块发给客户端，网关只能在 `[DONE]` 前追加 `validation` 事件；需要在非流式路径使用自动修复，或在业务侧丢弃/重试。
@@ -996,7 +1845,7 @@ httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False)
 
 本项目上游统一走 **OpenAI Chat Completions 协议**（`POST /v1/chat/completions`），而非 OpenAI 的 **Responses API**（`POST /v1/responses`）。原因：
 
-- **多供应商统一**：网关覆盖 OpenAI、DeepSeek、Kimi、Qwen、Ollama。Chat Completions 是事实上的兼容基线，上述供应商均实现该协议；Responses API 目前仅 OpenAI 官方支持，采用它会破坏「一个适配器通吃全部供应商」的架构对称性（路由/重试/熔断/计费都要分叉）。
+- **多供应商统一**：网关覆盖 OpenAI、DeepSeek、Kimi、Qwen、GLM、Ollama。Chat Completions 是事实上的兼容基线，上述供应商均实现该协议；Responses API 目前仅 OpenAI 官方支持，采用它会破坏「一个适配器通吃全部供应商」的架构对称性（路由/重试/熔断/计费都要分叉）。
 - **成熟稳定**：工具调用、结构化输出（`response_format`）、SSE 流式在该协议上均有完善且一致的支持，候选切换时各供应商行为对齐。
 - **生态工具链**：主流 SDK 与第三方网关均以 Chat Completions 为兼容目标。
 
@@ -1069,6 +1918,59 @@ providers          2
 
 该记录同时验证：候选链评分/重试/熔断过滤、trace 状态列与 payload 一致性、CLI 状态过滤正确。
 
+> **与下一节的关系（验收口径：两种协议 + 两个模型均可用）**：本节中的成功调用 `qwen-max` 走的是 **OpenAI 兼容协议**（`OpenAICompatAdapter`）；紧接着下一节补充 **Anthropic Messages 协议**（`AnthropicAdapter`）的真实调用成功记录 `claude-3-5-sonnet`（可经第三方中转站-非官方直连）。两节合起来直接对应作业验收要求“两种协议 + 两个模型均可用”：
+>
+> | 协议 | 适配器 | 真实调用模型 | 成功证据 | 记录位置 |
+> |---|---|---|---|---|
+> | OpenAI Chat Completions（`/v1/chat/completions`） | `OpenAICompatAdapter` | `qwen-max`（`provider=qwen`） | 200 响应 + trace `provider=qwen / status=success` | 本节 |
+> | Anthropic Messages（`/v1/messages`） | `AnthropicAdapter` | `claude-3-5-sonnet`（`provider=anthropic`，中转站实际模型 `claude-fable-5-2`） | 非流式 200 + trace `provider=anthropic / status=success` | 下一节 |
+
+## 验收记录：真实 Anthropic（Messages 协议）调用（经第三方中转站）
+
+**背景与限制（如实说明）**：中国大陆无法直连/充值官方 Claude，本节记录使用兼容 **Anthropic Messages API** 的第三方中转站 `https://nextco.work` 完成真实调用。**这不是官方直连**，中转站可能路由到其上游渠道，不代表官方 SLA。中转站已不提供旧模型 `claude-3-5-sonnet-20241022`（调用返回 `404 model_not_found`）；对外模型名保持 `claude-3-5-sonnet`，映射到中转站已验证可用的 `claude-fable-5-2`。中转站 Key 仅存放在本地 `.env` 的 `ANTHROPIC_API_KEY`（已被 `.gitignore` 忽略），不写入配置、文档或任何响应输出。
+
+**配置（`config/gateway.yaml`，热更新生效）**：`api_base_url: https://nextco.work`（适配器自动拼接 `/v1/messages`），`model_aliases.claude-3-5-sonnet: claude-fable-5-2`；`AnthropicAdapter` 使用 `x-api-key` + `anthropic-version: 2023-06-01` 并按标准 Anthropic 结构解析，无需改代码。
+
+**真实调用（非流式，显式 `model: "claude-3-5-sonnet"`）**
+
+Windows（PowerShell）：
+```powershell
+$body = '{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":"1+1=? Answer with just the number."}],"max_tokens":32,"stream":false}'
+[System.IO.File]::WriteAllText("$env:TEMP\req.json", $body, (New-Object System.Text.UTF8Encoding($false)))
+curl.exe -sS -X POST "http://127.0.0.1:8000/v1/chat/completions" `
+  -H "Authorization: Bearer sk-gateway-dev" `
+  -H "Content-Type: application/json" `
+  --data-binary "@$env:TEMP\req.json"
+```
+
+Git Bash：
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/v1/chat/completions" \
+  -H "Authorization: Bearer sk-gateway-dev" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<'JSON'
+{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":"1+1=? Answer with just the number."}],"max_tokens":32,"stream":false}
+JSON
+```
+
+响应（HTTP 200，摘录）：
+
+```json
+{"id":"chatcmpl-567f09fb31e44557bf90d74f","object":"chat.completion","created":1797839743,
+ "model":"claude-3-5-sonnet",
+ "choices":[{"index":0,"message":{"role":"assistant","content":"2"},"finish_reason":"stop","logprobs":null}],
+ "usage":{"prompt_tokens":8,"completion_tokens":6,"total_tokens":14,"complete":true,"estimated":false}}
+```
+
+**旁证**（`python -m cli.gateway_cli traces --model claude-3-5-sonnet --limit 1`）：
+
+```text
+{ ... "model": "claude-3-5-sonnet", "provider": "anthropic", "status": "success",
+  "payload": "{... \"provider\": \"anthropic\", \"model\": \"claude-3-5-sonnet\", \"status\": \"success\", \"attempts\": 1, ...}" }
+```
+
+该记录验证：Anthropic Messages 协议适配器在真实上游可用，响应为真实计量（`complete=true, estimated=false`）；配合上一节 OpenAI 兼容协议的 `qwen-max` 成功记录，覆盖“两种协议 + 两个模型均可用”的验收口径。
+
 ## 目录结构
 
 ```text
@@ -1083,6 +1985,9 @@ app/
   storage/              # MetricsStore（SQLite WAL + 幂等计费）
   main.py               # FastAPI 入口 + 生命周期 + 配置热更新 + /healthz /readyz /metrics
 cli/gateway_cli.py      # 运维查询 CLI
+scripts/benchmark.py    # 压测脚本（QPS/并发/P95，手动运行，支持 mock 模式）
+scripts/verify.py       # 一键功能验收脚本（7 项检查，支持 mock/外部模式）
+scripts/verify.sh       # 验收脚本 Bash 包装（自动定位虚拟环境解释器）
 config/gateway.yaml     # 配置（支持热更新）
 docker/                 # Dockerfile.gateway（运行时）/ Dockerfile.test（测试）
 tests/                  # E2E（全 mock）+ 单测

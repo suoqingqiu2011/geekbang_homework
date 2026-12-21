@@ -53,6 +53,83 @@ def test_garbage_fails():
     assert err is not None
 
 
+# ─────────────────────────────────────────────────────────────
+# 真平衡块提取边界（替换贪婪正则）
+# ─────────────────────────────────────────────────────────────
+def test_autofix_skips_prose_brace_fragment_before_json():
+    content = 'Use {} placeholders first. Result: {"intent": "greeting", "items": ["a"]} done'
+    data, err = _v().validate_response(content, SCHEMA)
+    assert err is None
+    assert data == {"intent": "greeting", "items": ["a"]}
+
+
+def test_autofix_handles_braces_and_quotes_inside_string_values():
+    content = 'Sure: {"intent": "a } b", "items": ["{", "}"]} Hope that helps!'
+    data, err = _v().validate_response(content, SCHEMA)
+    assert err is None
+    assert data["intent"] == "a } b"
+    assert data["items"] == ["{", "}"]
+
+
+def test_autofix_handles_code_fence_with_prose_braces():
+    content = 'Format example {key: value}\n```json\n{"intent": "greeting"}\n```'
+    data, err = _v().validate_response(content, SCHEMA)
+    assert err is None
+    assert data["intent"] == "greeting"
+
+
+def test_autofix_array_schema_with_prose():
+    array_schema = {"type": "array", "items": {"type": "string"}}
+    data, err = _v().validate_response('Result: ["a", "b"] hope that helps', array_schema)
+    assert err is None
+    assert data == ["a", "b"]
+
+
+def test_no_salvage_from_nested_object_when_outer_schema_invalid():
+    """外层 JSON 语法合法但 schema 不符时，不得把内层片段误当作修复结果。"""
+    data, err = _v().validate_response('{"error": {"intent": "oops"}}', SCHEMA)
+    assert err is not None
+    assert data == {"error": {"intent": "oops"}}
+
+
+# ─────────────────────────────────────────────────────────────
+# 严格 JSON：拒绝 NaN / Infinity / 溢出非有限数
+# ─────────────────────────────────────────────────────────────
+NUM_SCHEMA = {
+    "type": "object",
+    "properties": {"intent": {"type": "string"}, "score": {"type": "number"}},
+    "required": ["intent"],
+}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"intent": "greeting", "score": NaN}',
+        '{"intent": "greeting", "score": Infinity}',
+        '{"intent": "greeting", "score": -Infinity}',
+        '{"intent": "greeting", "score": 1e999}',
+    ],
+)
+def test_nonstandard_or_nonfinite_json_rejected(content):
+    data, err = _v().validate_response(content, NUM_SCHEMA)
+    assert data is None
+    assert err == "invalid_json"
+
+
+def test_validate_response_with_meta_reports_repaired():
+    v = _v()
+    data, err, repaired = v.validate_response_with_meta('{"intent": "greeting"}', SCHEMA)
+    assert err is None and data["intent"] == "greeting"
+    assert repaired is False
+
+    data, err, repaired = v.validate_response_with_meta(
+        'Prefix {"intent": "greeting"} suffix', SCHEMA
+    )
+    assert err is None and data["intent"] == "greeting"
+    assert repaired is True
+
+
 @pytest.mark.parametrize(
     "content",
     [

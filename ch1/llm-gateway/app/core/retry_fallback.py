@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
@@ -32,10 +33,21 @@ from ..errors import (
 from ..storage.metrics_store import MetricsStore
 from .cancellation import ClientDisconnected, is_cancellation
 from .circuit_breaker import CircuitBreakerManager
+from .spans import SpanRecorder
 
 logger = logging.getLogger("llm-gateway.retry-fallback")
 
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+# 上游 5xx 对外统一映射为 502 upstream_error（SPEC §5.5 / README 错误表）；
+# 原始状态码与响应摘要保留在 message 中便于排障。
+_UPSTREAM_5XX_STATUS = {500, 502, 503, 504}
+
+
+def _span_ctx(spans: Optional[SpanRecorder], name: str, **attributes: Any):
+    """可选 span 上下文：未接入 recorder 时退化为 nullcontext，不改变原流程。"""
+    if spans is None:
+        return nullcontext()
+    return spans.span(name, **attributes)
 
 
 @dataclass
@@ -146,6 +158,15 @@ class RetryFallbackManager:
                 config_missing,
             )
         if isinstance(exc, GatewayError):
+            # 上游 5xx（500/502/503/504）对外统一 502：避免与网关自身 503
+            # model_unavailable 等状态码混淆；code 仍为 upstream_error，
+            # message 保留原始状态与上游摘要。400/408/425/429 保持原状态码
+            # （400 供 response_format 降级判断，429 保留 retry_after 语义）。
+            if (
+                isinstance(exc, UpstreamError)
+                and getattr(exc, "http_status", None) in _UPSTREAM_5XX_STATUS
+            ):
+                return UpstreamError(exc.message, http_status=502), config_missing
             return exc, config_missing
         return UpstreamError(str(exc)), False
 
@@ -242,10 +263,12 @@ class RetryFallbackManager:
         on_attempt_failure: Optional[Callable[..., Awaitable[None]]] = None,
         *,
         rf_available: bool = False,
+        spans: Optional[SpanRecorder] = None,
     ) -> CallOutcome:
         """按候选链执行非流式调用。
 
         call_one(candidate, attempt, rf_degraded) → AdapterResult（或抛 GatewayError）
+        spans 为可选观测旁路收集器：仅记录 upstream_attempt / retry_backoff，不参与决策。
         """
         attempts_total = 0
         last_error: Optional[GatewayError] = None
@@ -268,9 +291,18 @@ class RetryFallbackManager:
                     attempts_total += 1
                     counted = True
                 try:
-                    result = await call_one(
-                        candidate, attempt=attempt, rf_degraded=rf_degraded
-                    )
+                    with _span_ctx(
+                        spans,
+                        "upstream_attempt",
+                        provider=candidate.provider,
+                        model=candidate.model_name,
+                        attempt=attempt,
+                        rf_degraded=rf_degraded,
+                        stream=False,
+                    ):
+                        result = await call_one(
+                            candidate, attempt=attempt, rf_degraded=rf_degraded
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 统一转换为错误
@@ -303,7 +335,17 @@ class RetryFallbackManager:
                             candidate.provider, candidate.model_name, attempt,
                             self.policy.max_attempts, failure.backoff, failure.error,
                         )
-                        await asyncio.sleep(failure.backoff)
+                        with _span_ctx(
+                            spans,
+                            "retry_backoff",
+                            provider=candidate.provider,
+                            model=candidate.model_name,
+                            attempt=attempt,
+                            backoff_ms=round(failure.backoff * 1000.0, 3),
+                            error_code=failure.error.code,
+                            stream=False,
+                        ):
+                            await asyncio.sleep(failure.backoff)
                         attempt += 1
                         counted = False
                         continue
@@ -345,6 +387,7 @@ class RetryFallbackManager:
         on_attempt_failure: Optional[Callable[..., Awaitable[None]]] = None,
         on_partial_failure: Optional[Callable[..., Awaitable[None]]] = None,
         on_cancel: Optional[Callable[..., Awaitable[None]]] = None,
+        spans: Optional[SpanRecorder] = None,
     ) -> AsyncIterator[StreamItem]:
         """按候选链执行流式调用，产出生命周期事件。
 
@@ -352,6 +395,7 @@ class RetryFallbackManager:
         read_event(agen) 由路由层注入（可在此竞争客户端断连信号）
         on_partial_failure(candidate, error, attempt, stream_chars)
         on_cancel(candidate, stream_chars, stream_started)
+        spans 为可选观测旁路收集器：仅记录 upstream_attempt / retry_backoff，不参与决策。
         """
         attempts_total = 0
         last_error: Optional[GatewayError] = None
@@ -388,60 +432,69 @@ class RetryFallbackManager:
                 )
 
                 try:
-                    agen = await open_stream(
-                        candidate, attempt=attempt, rf_degraded=rf_degraded
-                    )
-                    while True:
-                        if is_cancelled is not None and is_cancelled():
-                            raise ClientDisconnected()
-                        ev = (
-                            await read_event(agen)
-                            if read_event is not None
-                            else await agen.__anext__()
+                    with _span_ctx(
+                        spans,
+                        "upstream_attempt",
+                        provider=candidate.provider,
+                        model=candidate.model_name,
+                        attempt=attempt,
+                        rf_degraded=rf_degraded,
+                        stream=True,
+                    ):
+                        agen = await open_stream(
+                            candidate, attempt=attempt, rf_degraded=rf_degraded
                         )
-
-                        if ev.usage is not None:
-                            usage = ev.usage
-                            if ttft is None and ev.ttft_ms is not None:
-                                ttft = ev.ttft_ms
-                            if ev.finish_reason:
-                                finish_reason = ev.finish_reason
-                            await self._circuit.record_success(store, candidate.provider)
-                            yield StreamItem(
-                                kind="finished",
-                                candidate=candidate,
-                                attempt=attempt,
-                                attempts_total=attempts_total,
-                                outcome=CallOutcome(
-                                    provider=candidate.provider,
-                                    model=candidate.model_name,
-                                    attempts=attempts_total,
-                                    success=True,
-                                    usage=usage,
-                                    finish_reason=finish_reason,
-                                    ttft_ms=ttft or 0.0,
-                                    circuit_reason=decision.reason,
-                                ),
+                        while True:
+                            if is_cancelled is not None and is_cancelled():
+                                raise ClientDisconnected()
+                            ev = (
+                                await read_event(agen)
+                                if read_event is not None
+                                else await agen.__anext__()
                             )
-                            return
 
-                        if ev.delta or ev.finish_reason:
-                            if ttft is None and ev.ttft_ms is not None:
-                                ttft = ev.ttft_ms
-                            attempt_started = True
-                            request_committed = True
-                            if ev.delta:
-                                attempt_chars += len(ev.delta)
-                            if ev.finish_reason:
-                                finish_reason = ev.finish_reason
-                            yield StreamItem(
-                                kind="delta",
-                                candidate=candidate,
-                                event=ev,
-                                attempt=attempt,
-                                attempts_total=attempts_total,
-                                stream_chars=attempt_chars,
-                            )
+                            if ev.usage is not None:
+                                usage = ev.usage
+                                if ttft is None and ev.ttft_ms is not None:
+                                    ttft = ev.ttft_ms
+                                if ev.finish_reason:
+                                    finish_reason = ev.finish_reason
+                                await self._circuit.record_success(store, candidate.provider)
+                                yield StreamItem(
+                                    kind="finished",
+                                    candidate=candidate,
+                                    attempt=attempt,
+                                    attempts_total=attempts_total,
+                                    outcome=CallOutcome(
+                                        provider=candidate.provider,
+                                        model=candidate.model_name,
+                                        attempts=attempts_total,
+                                        success=True,
+                                        usage=usage,
+                                        finish_reason=finish_reason,
+                                        ttft_ms=ttft or 0.0,
+                                        circuit_reason=decision.reason,
+                                    ),
+                                )
+                                return
+
+                            if ev.delta or ev.finish_reason:
+                                if ttft is None and ev.ttft_ms is not None:
+                                    ttft = ev.ttft_ms
+                                attempt_started = True
+                                request_committed = True
+                                if ev.delta:
+                                    attempt_chars += len(ev.delta)
+                                if ev.finish_reason:
+                                    finish_reason = ev.finish_reason
+                                yield StreamItem(
+                                    kind="delta",
+                                    candidate=candidate,
+                                    event=ev,
+                                    attempt=attempt,
+                                    attempts_total=attempts_total,
+                                    stream_chars=attempt_chars,
+                                )
 
                 except StopAsyncIteration:
                     # 流正常结束但无 usage 事件：标记为不完整 + 估算
@@ -552,7 +605,17 @@ class RetryFallbackManager:
                             candidate.provider, candidate.model_name, attempt,
                             self.policy.max_attempts, failure.backoff, failure.error,
                         )
-                        await asyncio.sleep(failure.backoff)
+                        with _span_ctx(
+                            spans,
+                            "retry_backoff",
+                            provider=candidate.provider,
+                            model=candidate.model_name,
+                            attempt=attempt,
+                            backoff_ms=round(failure.backoff * 1000.0, 3),
+                            error_code=failure.error.code,
+                            stream=True,
+                        ):
+                            await asyncio.sleep(failure.backoff)
                         attempt += 1
                         counted = False
                         continue

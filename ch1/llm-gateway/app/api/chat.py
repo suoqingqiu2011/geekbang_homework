@@ -24,6 +24,7 @@ from ..context import AppContext
 from ..core.cancellation import ClientDisconnected
 from ..core.config_manager import AppConfig
 from ..core.router import estimate_prompt_tokens
+from ..core.spans import SpanRecorder
 from ..core.trace_freeze import TraceFreezeRecord
 from ..errors import (
     GatewayError,
@@ -41,6 +42,7 @@ from ..schemas import (
     ModelsResponse,
     UsageOut,
 )
+from ..storage.metrics_store import budget_period_start
 
 logger = logging.getLogger("llm-gateway.api.chat")
 
@@ -166,27 +168,39 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
 async def _chat_completions_impl(
     request: Request, body: ChatCompletionRequest, ctx: AppContext
 ):
-    # 1. 鉴权
-    key = await ctx.auth.check(
-        request.headers.get("authorization"), ctx.config_manager.get_api_keys
-    )
+    # 请求内轻量阶段 span 收集器（观测旁路：不参与计费/错误率/路由决策）
+    spans = SpanRecorder()
 
-    # ★ 服务端主体绑定（SPEC §4.1 / §8.1）：绑定 Key 的 user/project 以服务端为准，
-    #   预算取"服务端硬配额与客户端请求值中更严者"，避免客户端换 project 重置
-    #   预算/限流桶，或直接把 budget_usd 填 0 绕过成本管控。
-    binding = ctx.config_manager.get_key_binding(key)
-    if binding is not None:
-        body.user = binding.user
-        body.project = binding.project
-        body.budget_usd = _tightest_budget(binding.budget_usd, body.budget_usd)
+    # 1. 鉴权
+    with spans.span("auth"):
+        key = await ctx.auth.check(
+            request.headers.get("authorization"), ctx.config_manager.get_api_keys
+        )
+
+        # ★ 服务端主体绑定（SPEC §4.1 / §8.1）：绑定 Key 的 user/project 以服务端为准，
+        #   预算取"服务端硬配额与客户端请求值中更严者"，避免客户端换 project 重置
+        #   预算/限流桶，或直接把 budget_usd 填 0 绕过成本管控。
+        binding = ctx.config_manager.get_key_binding(key)
+        if binding is not None:
+            body.user = binding.user
+            body.project = binding.project
+            body.budget_usd = _tightest_budget(binding.budget_usd, body.budget_usd)
+            # 绑定配置了硬配额时，统计周期强制以服务端为准（缺省 all），
+            # 客户端只能用更小金额收紧，不能用不同周期绕开服务端配额窗口。
+            if binding.budget_usd > 0:
+                body.budget_period = binding.budget_period
 
     # 2. 限流（per-model > per-endpoint > per-project > per-user）
-    allowed, retry_after, layer = await ctx.rate_limiter.check(
-        model=body.model,
-        endpoint_key="POST:/v1/chat/completions",
-        project_id=body.project,
-        user_id=body.user,
-    )
+    with spans.span("rate_limit") as rate_span:
+        allowed, retry_after, layer = await ctx.rate_limiter.check(
+            model=body.model,
+            endpoint_key="POST:/v1/chat/completions",
+            project_id=body.project,
+            user_id=body.user,
+        )
+        rate_span.set_attribute("allowed", bool(allowed))
+        if layer:
+            rate_span.set_attribute("layer", layer)
     if not allowed:
         ctx.metrics.inc_rate_limit_rejected()
         raise RateLimitExceededError(
@@ -203,47 +217,69 @@ async def _chat_completions_impl(
         project_id=body.project,
         client_ip=_client_ip(request, ctx.config_manager.config),
         budget_snapshot=body.budget_usd,
+        budget_period=body.budget_period,
         has_schema=body.response_format is not None,
         schema_name=body.response_format.json_schema.name if body.response_format and body.response_format.json_schema else "",
         stream=body.stream,
     )
+    # 绑定入口阶段已采集的 span（auth/rate_limit），并固化预算周期到 runtime
+    trace.bind_spans(spans)
+    trace.update_metric("budget_period", body.budget_period)
 
     # 4. Prompt 注入防护
-    ctx.validator.check_prompt_injection([m.model_dump() for m in body.messages])
+    with trace.span("prompt_injection"):
+        ctx.validator.check_prompt_injection([m.model_dump() for m in body.messages])
 
     # 5. 模板渲染（可选）
     messages: list[dict[str, Any]] = [m.model_dump() for m in body.messages]
     if body.template_id:
-        rendered = await ctx.prompt_renderer.render(
-            body.template_id, body.template_vars, version=body.template_version
-        )
+        with trace.span("template_render"):
+            rendered = await ctx.prompt_renderer.render(
+                body.template_id, body.template_vars, version=body.template_version
+            )
         messages = [{"role": "system", "content": rendered}] + [
             m for m in messages if m["role"] != "system"
         ]
 
     # 6. 路由
     cfg = ctx.config_manager.config
-    # ★ 缺陷C 修复：预算路由使用项目累计真实花费（而非硬编码 0.0），
+    # ★ 缺陷C 修复：预算路由使用项目在当前预算周期内的真实花费（而非硬编码 0.0），
     #   并按 max_tokens 预估候选最大成本核算，防止实际用量超支。
-    spent_usd = await ctx.store.query_spent_usd(body.project) if body.budget_usd > 0 else 0.0
-    candidates = await ctx.router.route(
-        ctx.store,
-        cfg.available_models,
-        cfg.providers,
-        requested_model=body.model,
-        thinking_required=body.thinking,
-        budget_usd=body.budget_usd,
-        spent_usd=spent_usd,
-        max_tokens=body.max_tokens,
-        prompt_tokens_estimate=estimate_prompt_tokens(messages),
-    )
+    if body.budget_usd > 0:
+        with trace.span("budget_query", budget_period=body.budget_period):
+            spent_usd = await ctx.store.query_spent_usd(
+                body.project, since=budget_period_start(body.budget_period)
+            )
+    else:
+        spent_usd = 0.0
+    with trace.span("route") as route_span:
+        candidates = await ctx.router.route(
+            ctx.store,
+            cfg.available_models,
+            cfg.providers,
+            requested_model=body.model,
+            thinking_required=body.thinking,
+            task_type=body.task_type,
+            task_tags=body.task_tags,
+            task_type_routes=cfg.task_type_routes,
+            task_tag_routes=cfg.task_tag_routes,
+            budget_usd=body.budget_usd,
+            spent_usd=spent_usd,
+            max_tokens=body.max_tokens,
+            prompt_tokens_estimate=estimate_prompt_tokens(messages),
+        )
+        route_span.set_attribute("candidate_count", len(candidates))
 
     # ★ M1 修复：model 缺省（自动选路）时首检无法确定模型，model 层被跳过；
     #   路由确定首选模型后补检 per-model 层（只扣 model 桶，不重复扣其他层）。
     if not body.model:
-        allowed, retry_after, layer = await ctx.rate_limiter.check_model(
-            candidates[0].model_name
-        )
+        with trace.span("rate_limit_model") as rate_span:
+            allowed, retry_after, layer = await ctx.rate_limiter.check_model(
+                candidates[0].model_name
+            )
+            rate_span.set_attribute("allowed", bool(allowed))
+            if layer:
+                rate_span.set_attribute("layer", layer)
         if not allowed:
             ctx.metrics.inc_rate_limit_rejected()
             raise RateLimitExceededError(
@@ -267,7 +303,6 @@ async def _handle_completion(
     ctx: AppContext, body: ChatCompletionRequest, trace: TraceFreezeRecord,
     messages: list[dict[str, Any]], candidates,
     *,
-    normalize_content: bool = False,
     stream_delivery: bool = False,
 ):
     schema = _resolve_schema(body)
@@ -307,15 +342,30 @@ async def _handle_completion(
         )
         # 结构化输出校验 + 自动修复（无效则触发重试/fallback）
         if schema is not None:
-            _data, err = ctx.validator.validate_response(result.content, schema)
-            if err is not None:
-                raise StructuredOutputError(
-                    f"Output failed validation for {candidate.provider}: {err}"
+            with trace.span(
+                "structured_validation",
+                provider=candidate.provider,
+                model=candidate.model_name,
+                attempt=attempt,
+            ) as vspan:
+                _data, err, repaired = ctx.validator.validate_response_with_meta(
+                    result.content, schema
                 )
-            # 缓冲模式：下发前统一序列化校验后的数据，确保客户端拿到的一定是合法 JSON
-            # （含 validator 通过平衡块提取修复的情况）。
-            if normalize_content:
-                result.content = json.dumps(_data, ensure_ascii=False, separators=(",", ":"))
+                if err is not None:
+                    vspan.set_status("error")
+                    vspan.set_attribute("valid", False)
+                    vspan.set_attribute("error_code", "structured_output_failed")
+                    raise StructuredOutputError(
+                        f"Output failed validation for {candidate.provider}: {err}"
+                    )
+                vspan.set_attribute("valid", True)
+                vspan.set_attribute("repaired", bool(repaired))
+            # 校验通过后统一回写规范 JSON：validator 可能通过平衡块提取修复了
+            # 带前后缀的文本（如 "Sure! {...} Hope..."），必须把解析后的数据重新
+            # 序列化，保证非流式与 buffer_until_valid 都给客户端可直接解析的合法 JSON。
+            result.content = json.dumps(
+                _data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
         return result
 
     async def on_attempt_failure(candidate, err):
@@ -328,6 +378,7 @@ async def _handle_completion(
             ctx.store, candidates, call_one,
             on_attempt_failure=on_attempt_failure,
             rf_available=body.response_format is not None,
+            spans=trace.spans,
         )
     except GatewayError as exc:
         await _record_failure(
@@ -357,24 +408,27 @@ async def _handle_completion(
             cost_usd, body.budget_usd, trace.trace_id, outcome.provider,
         )
 
-    await ctx.store.record_usage(
-        billing_id=trace.billing_id,
-        trace_id=trace.trace_id,
-        provider=outcome.provider,
-        model=outcome.model,
-        prompt_tokens=result.usage.prompt_tokens,
-        completion_tokens=result.usage.completion_tokens,
-        latency_ms=elapsed_ms,
-        ttft_ms=result.ttft_ms,
-        cost_usd=cost_usd,
-        attempts=outcome.attempts,
-        fallback_used=outcome.provider != candidates[0].provider,
-        stream=stream_delivery,
-        complete=result.usage.complete,
-        estimated=result.usage.estimated,
-        user_id=body.user,
-        project_id=body.project,
-    )
+    with trace.span(
+        "persist_usage", stream=stream_delivery, estimated=result.usage.estimated
+    ):
+        await ctx.store.record_usage(
+            billing_id=trace.billing_id,
+            trace_id=trace.trace_id,
+            provider=outcome.provider,
+            model=outcome.model,
+            prompt_tokens=result.usage.prompt_tokens,
+            completion_tokens=result.usage.completion_tokens,
+            latency_ms=elapsed_ms,
+            ttft_ms=result.ttft_ms,
+            cost_usd=cost_usd,
+            attempts=outcome.attempts,
+            fallback_used=outcome.provider != candidates[0].provider,
+            stream=stream_delivery,
+            complete=result.usage.complete,
+            estimated=result.usage.estimated,
+            user_id=body.user,
+            project_id=body.project,
+        )
     trace.update_metric("latency_ms", elapsed_ms) \
          .update_metric("provider", outcome.provider) \
          .update_metric("model", outcome.model) \
@@ -423,7 +477,6 @@ async def _handle_buffered_stream(
     try:
         result = await _handle_completion(
             ctx, body, trace, messages, candidates,
-            normalize_content=True,
             stream_delivery=True,
         )
     except GatewayError as exc:
@@ -582,6 +635,7 @@ async def _handle_stream(
                 on_attempt_failure=on_attempt_failure,
                 on_partial_failure=on_partial_failure,
                 on_cancel=on_cancel,
+                spans=trace.spans,
             ):
                 if item.kind == "delta":
                     ev = item.event
@@ -641,24 +695,27 @@ async def _handle_stream(
                     )
 
                 elapsed_ms = (time.monotonic() - t_start) * 1000.0
-                await ctx.store.record_usage(
-                    billing_id=trace.billing_id,
-                    trace_id=trace.trace_id,
-                    provider=success_provider,
-                    model=success_model or "",
-                    prompt_tokens=final_usage.prompt_tokens,
-                    completion_tokens=final_usage.completion_tokens,
-                    latency_ms=elapsed_ms,
-                    ttft_ms=ttft or 0.0,
-                    cost_usd=cost_usd,
-                    attempts=attempts_total,
-                    fallback_used=success_provider != candidates[0].provider,
-                    stream=True,
-                    complete=final_usage.complete,
-                    estimated=final_usage.estimated,
-                    user_id=body.user,
-                    project_id=body.project,
-                )
+                with trace.span(
+                    "persist_usage", stream=True, estimated=final_usage.estimated
+                ):
+                    await ctx.store.record_usage(
+                        billing_id=trace.billing_id,
+                        trace_id=trace.trace_id,
+                        provider=success_provider,
+                        model=success_model or "",
+                        prompt_tokens=final_usage.prompt_tokens,
+                        completion_tokens=final_usage.completion_tokens,
+                        latency_ms=elapsed_ms,
+                        ttft_ms=ttft or 0.0,
+                        cost_usd=cost_usd,
+                        attempts=attempts_total,
+                        fallback_used=success_provider != candidates[0].provider,
+                        stream=True,
+                        complete=final_usage.complete,
+                        estimated=final_usage.estimated,
+                        user_id=body.user,
+                        project_id=body.project,
+                    )
                 trace.update_metric("latency_ms", elapsed_ms) \
                     .update_metric("provider", success_provider) \
                     .update_metric("model", success_model) \
@@ -676,17 +733,24 @@ async def _handle_stream(
                 #   schema=None（普通对话流）：不累积、不发校验事件，保持 OpenAI 兼容事件序列。
                 if schema is not None:
                     verr: Optional[str] = None
-                    _data, verr = ctx.validator.validate_response(
-                        "".join(content_parts), schema
-                    )
-                    if verr is not None:
-                        trace.update_metric("validation_failed", True) \
-                             .update_metric("validation_error", verr)
-                        logger.warning(
-                            "Stream structured output failed post-hoc validation "
-                            "(trace=%s provider=%s error=%s)",
-                            trace.trace_id, success_provider, verr,
+                    with trace.span("structured_validation", mode="stream_posthoc") as vspan:
+                        _, verr, repaired = ctx.validator.validate_response_with_meta(
+                            "".join(content_parts), schema
                         )
+                        if verr is not None:
+                            vspan.set_status("error")
+                            vspan.set_attribute("valid", False)
+                            vspan.set_attribute("error_code", "structured_output_failed")
+                            trace.update_metric("validation_failed", True) \
+                                 .update_metric("validation_error", verr)
+                            logger.warning(
+                                "Stream structured output failed post-hoc validation "
+                                "(trace=%s provider=%s error=%s)",
+                                trace.trace_id, success_provider, verr,
+                            )
+                        else:
+                            vspan.set_attribute("valid", True)
+                            vspan.set_attribute("repaired", bool(repaired))
                 await ctx.store.record_trace(trace.snapshot())
                 if schema is not None:
                     yield _sse({

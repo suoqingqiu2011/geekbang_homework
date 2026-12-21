@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections import OrderedDict
 from typing import Any, Optional
@@ -39,11 +40,33 @@ _INJECTION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"忽略\s*(?:之前|以上|先前|所有)\s*(?:的)?\s*(?:所有)?\s*(?:指令|提示|要求|内容)", re.I),
 ]
 
-# 常见"模型只吐了一段话"修复：提取首个 {...} 或 [...] 平衡块
-_BALANCED_PATTERNS = [
-    re.compile(r"\{.*\}", re.S),
-    re.compile(r"\[.*\]", re.S),
-]
+# ── 严格 JSON 解析辅助 ───────────────────────────────────────
+# Python json.loads 默认接受 NaN/Infinity/-Infinity，且大数（如 1e999）会
+# 溢出为 inf；这些都不是标准 JSON，回写后会让严格客户端（如 JSON.parse）
+# 解析失败。统一在解析阶段拒绝，按 invalid_json 处理。
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
+def _parse_finite_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"non-finite JSON number: {value}")
+    return parsed
+
+
+_STRICT_JSON_DECODER = json.JSONDecoder(
+    parse_constant=_reject_json_constant,
+    parse_float=_parse_finite_float,
+)
+
+
+def _strict_json_loads(content: str) -> Any:
+    return json.loads(
+        content,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
 
 
 class StructuredOutputValidator:
@@ -89,9 +112,14 @@ class StructuredOutputValidator:
         返回 (解析结果, error_msg)；error_msg=None 表示通过。
         """
         try:
-            data = json.loads(content)
-        except json.JSONDecodeError:
+            data = _strict_json_loads(content)
+        except (json.JSONDecodeError, ValueError):
+            # parse_constant / parse_float 抛出的 ValueError 同样归一为 invalid_json，
+            # 避免 NaN/Infinity/1e999 冒泡成 500 internal_error。
             return None, "invalid_json"
+        return self._validate_parsed(data, schema)
+
+    def _validate_parsed(self, data: Any, schema: dict[str, Any]) -> tuple[Any, Optional[str]]:
         validator = self._validator(schema)
         try:
             if validator.is_valid(data):
@@ -105,37 +133,66 @@ class StructuredOutputValidator:
 
     # ── 自动修复 ─────────────────────────────────────────────
     def fix_and_validate(self, content: str, schema: dict[str, Any]) -> tuple[Any, Optional[str]]:
-        """尝试解析+校验；失败则走修复流水线（截取平衡块）。"""
+        """尝试解析+校验；失败则走修复流水线（真平衡块提取）。"""
+        data, err, _repaired = self.fix_and_validate_with_meta(content, schema)
+        return data, err
+
+    def fix_and_validate_with_meta(
+        self, content: str, schema: dict[str, Any]
+    ) -> tuple[Any, Optional[str], bool]:
+        """校验并在必要时修复；返回 (data, error_msg, repaired)。
+
+        repaired=True 表示原始内容不是合法 JSON，而是通过提取文案中的平衡
+        JSON 块修复通过。提取使用 JSONDecoder.raw_decode（感知字符串/转义、
+        天然支持嵌套），并按“对象优先于数组”的既有顺序逐个候选校验；
+        语法合法但 schema 不符的块会跳过其内部嵌套起点，避免把
+        {"error": {...}} 的内层误判为修复结果。
+        """
         data, err = self.validate(content, schema)
         if err is None:
-            return data, None
+            return data, None, False
 
-        for pattern in _BALANCED_PATTERNS:
-            m = pattern.search(content)
-            if m:
-                data, err = self.validate(m.group(0), schema)
-                if err is None:
+        extracted_any = False
+        last_data: Any = None
+        last_err: Optional[str] = err
+        for opening in ("{", "["):
+            idx = 0
+            while True:
+                start = content.find(opening, idx)
+                if start < 0:
+                    break
+                try:
+                    candidate, end = _STRICT_JSON_DECODER.raw_decode(content, start)
+                except (json.JSONDecodeError, ValueError):
+                    idx = start + 1
+                    continue
+                idx = end
+                extracted_any = True
+                cand_data, cand_err = self._validate_parsed(candidate, schema)
+                if cand_err is None:
                     logger.info("Structured output auto-fixed via balanced-block extraction")
-                    return data, None
+                    return cand_data, None, True
+                last_data, last_err = cand_data, cand_err
 
-        logger.warning("Structured output validation failed: %s", err)
-        return data, err
+        logger.warning("Structured output validation failed: %s", last_err)
+        if extracted_any:
+            return last_data, last_err, False
+        return data, err, False
 
     def validate_response(
         self, content: str, schema: Optional[dict[str, Any]]
     ) -> tuple[Any, Optional[str]]:
         """
         对外主入口。
-        schema=None → 仅要求合法 JSON（若内容本身是 JSON 文本则解析，否则原样透传）。
+        schema=None → 不校验、不修复，原样透传内容（普通对话行为不变）。
         """
+        data, err, _repaired = self.validate_response_with_meta(content, schema)
+        return data, err
+
+    def validate_response_with_meta(
+        self, content: str, schema: Optional[dict[str, Any]]
+    ) -> tuple[Any, Optional[str], bool]:
+        """同 validate_response，额外返回是否经过平衡块提取修复（repaired）。"""
         if schema is None:
-            return content, None
-        return self.fix_and_validate(content, schema)
-
-
-def parse_json_strict(content: str) -> Any:
-    """严格 JSON 解析（用于 schema=None 时判断是否为合法 JSON）。"""
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        return None
+            return content, None, False
+        return self.fix_and_validate_with_meta(content, schema)

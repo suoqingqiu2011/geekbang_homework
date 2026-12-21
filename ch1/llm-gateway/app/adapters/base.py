@@ -12,6 +12,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
+import httpx
+
 from ..core.config_manager import ProviderConfig
 from ..core.http_client_pool import SharedHttpClientPool
 
@@ -98,6 +100,12 @@ class BaseAdapter(ABC):
         """流式补全（异步生成器）。调用方负责在取消时 aclose。"""
 
     # ── 公共工具 ─────────────────────────────────────────────
+    def _request_timeout(self) -> httpx.Timeout:
+        """单请求超时：provider.timeout 覆盖读取超时，其余沿用连接池配置。"""
+        return self.http_pool.timeout_for(
+            self.provider.resolve_read_timeout(self.http_pool.read_timeout)
+        )
+
     @staticmethod
     def _trace_headers(trace_id: str) -> dict[str, str]:
         return {"X-Trace-Id": trace_id} if trace_id else {}

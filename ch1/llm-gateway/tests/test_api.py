@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 import pytest
@@ -23,6 +24,29 @@ def _req(model: str | None = "ok", **overrides: Any) -> dict[str, Any]:
     }
     body.update(overrides)
     return body
+
+
+async def _seed_usage_with_age(
+    ctx, *, billing_id: str, project: str, cost_usd: float, age_seconds: float
+) -> None:
+    """写入一条成功计费记录并把 created_at 回拨到指定年龄（验证预算周期窗口）。"""
+    await ctx.store.record_usage(
+        billing_id=billing_id,
+        trace_id=f"trace-{billing_id}",
+        provider="ok",
+        model="ok",
+        prompt_tokens=1,
+        completion_tokens=1,
+        latency_ms=1.0,
+        cost_usd=cost_usd,
+        project_id=project,
+    )
+    db = ctx.store._require_db()  # noqa: SLF001
+    await db.execute(
+        "UPDATE usage_metrics SET created_at = ? WHERE billing_id = ?",
+        (time.time() - age_seconds, billing_id),
+    )
+    await db.commit()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -83,6 +107,45 @@ async def test_chat_invalid_body(gateway):
         json={"model": "ok", "messages": []},  # 空 messages → 400
         headers=_headers(),
     )
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "invalid_request"
+
+
+# ─────────────────────────────────────────────────────────────
+# 按任务类型 / 任务标签选路
+# ─────────────────────────────────────────────────────────────
+async def test_task_type_selects_candidate_chain(gateway):
+    """省略 model + task_type → 命中配置链首模型（claude-ok，而非默认评分路由）。"""
+    body = {"messages": [{"role": "user", "content": "hello"}], "task_type": "code"}
+    r = await gateway["client"].post("/v1/chat/completions", json=body, headers=_headers())
+    assert r.status_code == 200
+    assert r.json()["model"] == "claude-ok"
+
+
+async def test_task_tags_select_candidate_chain(gateway):
+    body = {"messages": [{"role": "user", "content": "hello"}], "task_tags": ["fast"]}
+    r = await gateway["client"].post("/v1/chat/completions", json=body, headers=_headers())
+    assert r.status_code == 200
+    assert r.json()["model"] == "ok"
+
+
+async def test_explicit_model_overrides_task_routing(gateway):
+    body = {
+        "model": "ok",
+        "messages": [{"role": "user", "content": "hello"}],
+        "task_type": "code",
+    }
+    r = await gateway["client"].post("/v1/chat/completions", json=body, headers=_headers())
+    assert r.status_code == 200
+    assert r.json()["model"] == "ok"
+
+
+async def test_empty_task_tag_rejected(gateway):
+    body = {
+        "messages": [{"role": "user", "content": "hello"}],
+        "task_tags": ["  "],
+    }
+    r = await gateway["client"].post("/v1/chat/completions", json=body, headers=_headers())
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "invalid_request"
 
@@ -312,6 +375,127 @@ async def test_budget_exceeded_recorded_in_trace(gateway):
     ).fetchone()
     assert row is not None
     assert json.loads(row["payload"])["budget_exceeded"] is True
+
+
+# ─────────────────────────────────────────────────────────────
+# 预算周期：all（默认）/ day / week / month
+# ─────────────────────────────────────────────────────────────
+async def test_invalid_budget_period_rejected(gateway):
+    body = _req(budget_usd=1.0, budget_period="year")
+    r = await gateway["client"].post("/v1/chat/completions", json=body, headers=_headers())
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "invalid_request"
+
+
+async def test_budget_period_day_excludes_previous_days(gateway):
+    ctx = gateway["ctx"]
+    await _seed_usage_with_age(
+        ctx, billing_id="old-day", project="proj-day", cost_usd=0.01, age_seconds=2 * 86400
+    )
+    body = _req(
+        "ok", budget_usd=0.001, budget_period="day", project="proj-day",
+        max_tokens=10, trace_id="trace-period-day",
+    )
+    r = await gateway["client"].post("/v1/chat/completions", json=body, headers=_headers())
+    assert r.status_code == 200  # 前日花费不计入今日窗口
+
+    # trace 固化请求时的预算周期快照
+    row = await (
+        await ctx.store._require_db().execute(
+            "SELECT payload FROM traces WHERE trace_id = ?", ("trace-period-day",)
+        )
+    ).fetchone()
+    assert row is not None
+    assert json.loads(row["payload"])["budget_period"] == "day"
+
+    # 同一项目默认 all（历史累计）仍包含前日花费 → 预算耗尽
+    body_all = _req(
+        "ok", budget_usd=0.001, project="proj-day", max_tokens=10
+    )
+    r_all = await gateway["client"].post(
+        "/v1/chat/completions", json=body_all, headers=_headers()
+    )
+    assert r_all.status_code == 402
+    assert r_all.json()["error"]["code"] == "budget_exhausted"
+
+
+async def test_budget_period_week_and_month_windows(gateway):
+    ctx = gateway["ctx"]
+    # 8 天前必然早于本周一（自然周窗口之外）
+    await _seed_usage_with_age(
+        ctx, billing_id="old-week", project="proj-week", cost_usd=0.01, age_seconds=8 * 86400
+    )
+    r_week = await gateway["client"].post(
+        "/v1/chat/completions",
+        json=_req(
+            "ok", budget_usd=0.001, budget_period="week", project="proj-week", max_tokens=10
+        ),
+        headers=_headers(),
+    )
+    assert r_week.status_code == 200
+
+    # 40 天前必然早于本月 1 日（自然月窗口之外）
+    await _seed_usage_with_age(
+        ctx, billing_id="old-month", project="proj-month", cost_usd=0.01, age_seconds=40 * 86400
+    )
+    r_month = await gateway["client"].post(
+        "/v1/chat/completions",
+        json=_req(
+            "ok", budget_usd=0.001, budget_period="month", project="proj-month", max_tokens=10
+        ),
+        headers=_headers(),
+    )
+    assert r_month.status_code == 200
+
+
+async def test_bound_key_budget_period_is_authoritative(monkeypatch, tmp_path, mock_url):
+    """绑定 Key 配置了硬配额时，周期强制以服务端为准（客户端 all 不能绕过 day）。"""
+    import httpx
+
+    from app.main import create_app
+
+    cfg_path = tmp_path / "gateway_bound.yaml"
+    write_test_config(
+        cfg_path,
+        mock_url,
+        api_keys=[{
+            "key": "sk-bound",
+            "user": "team-a",
+            "project": "proj-a",
+            "budget_usd": 0.001,
+            "budget_period": "day",
+        }],
+    )
+    monkeypatch.setenv("GATEWAY_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("GATEWAY_DB_PATH", str(tmp_path / "bound_metrics.db"))
+    monkeypatch.setenv("GATEWAY_API_KEYS", "sk-bound")
+    monkeypatch.setenv("MOCK_KEY", "sk-test")
+
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+    headers = {"Authorization": "Bearer sk-bound"}
+    async with app.router.lifespan_context(app):
+        ctx = app.state.ctx
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://gateway-test", timeout=20.0
+        ) as client:
+            # 2 天前历史花费：绑定 period=day 生效 → 不计入今日窗口（客户端传 all 无效）
+            await _seed_usage_with_age(
+                ctx, billing_id="old-bound", project="proj-a",
+                cost_usd=0.01, age_seconds=2 * 86400,
+            )
+            body = _req("ok", budget_usd=100.0, budget_period="all", max_tokens=10)
+            r = await client.post("/v1/chat/completions", json=body, headers=headers)
+            assert r.status_code == 200
+
+            # 当前窗口新增花费超过绑定额度 → 402（金额仍取服务端与客户端更严者）
+            await _seed_usage_with_age(
+                ctx, billing_id="now-bound", project="proj-a",
+                cost_usd=0.01, age_seconds=0,
+            )
+            r2 = await client.post("/v1/chat/completions", json=body, headers=headers)
+            assert r2.status_code == 402
+            assert r2.json()["error"]["code"] == "budget_exhausted"
 
 
 # ─────────────────────────────────────────────────────────────

@@ -179,6 +179,55 @@ async def test_anthropic_uses_prompt_constraint(multi_gateway):
 
 
 # ─────────────────────────────────────────────────────────────
+# 集成：非流式结构化输出 · 平衡块提取修复后回写规范 JSON
+# ─────────────────────────────────────────────────────────────
+async def test_nonstream_structured_output_rewrites_prefixed_json(gateway):
+    """上游在 JSON 前后夹带说明文本：校验通过后响应 content 必须回写为纯 JSON。"""
+    take_openai_requests()  # 清空历史捕获，避免污染后续用例的上游请求断言
+    r = await gateway["client"].post(
+        "/v1/chat/completions",
+        json=_req("jsonprefix", response_format=RF),
+        headers=_headers(),
+    )
+    assert r.status_code == 200
+    content = r.json()["choices"][0]["message"]["content"]
+    # 前后缀说明文本被去除：客户端无需二次提取即可直接解析
+    assert json.loads(content) == {"intent": "greeting", "items": ["a", "b"]}
+    assert "Sure" not in content and "Hope" not in content
+    # 取出并清空上游捕获，避免污染后续用例的上游请求断言
+    assert take_openai_requests()[-1]["model"] == "jsonprefix"
+
+
+async def test_nonstream_json_object_mode_rewrites_prefixed_json(gateway):
+    """json_object 模式（schema 退化为 {"type":"object"}）同样回写规范 JSON。"""
+    take_openai_requests()  # 清空历史捕获，避免污染后续用例的上游请求断言
+    r = await gateway["client"].post(
+        "/v1/chat/completions",
+        json=_req("jsonprefix", response_format={"type": "json_object"}),
+        headers=_headers(),
+    )
+    assert r.status_code == 200
+    content = r.json()["choices"][0]["message"]["content"]
+    assert json.loads(content) == {"intent": "greeting", "items": ["a", "b"]}
+    assert "Sure" not in content and "Hope" not in content
+    # 取出并清空上游捕获，避免污染后续用例的上游请求断言
+    assert take_openai_requests()[-1]["model"] == "jsonprefix"
+
+
+async def test_nonstream_nonstandard_json_number_returns_502_not_500(gateway):
+    """上游返回 NaN（非标准 JSON）→ 校验失败 502 structured_output_failed，而非 500。"""
+    take_openai_requests()  # 清空历史捕获，避免污染后续用例的上游请求断言
+    r = await gateway["client"].post(
+        "/v1/chat/completions",
+        json=_req("badnan", response_format=RF),
+        headers=_headers(),
+    )
+    assert r.status_code == 502
+    assert r.json()["error"]["code"] == "structured_output_failed"
+    assert take_openai_requests()[-1]["model"] == "badnan"
+
+
+# ─────────────────────────────────────────────────────────────
 # 集成：上游 400 → 去掉 response_format 自动重试（非流式）
 # ─────────────────────────────────────────────────────────────
 async def test_upstream_400_degrades_retry_nonstream(gateway):

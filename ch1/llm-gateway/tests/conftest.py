@@ -60,7 +60,8 @@ async def mock_url() -> AsyncIterator[str]:
 # Test gateway configuration factory
 # ─────────────────────────────────────────────────────────────
 def write_test_config(path: Path, mock_url: str, *, rate: dict[str, float] | None = None,
-                      model_limit: float | None = None, bucket_capacity: float | None = None) -> None:
+                      model_limit: float | None = None, bucket_capacity: float | None = None,
+                      api_keys: list | None = None) -> None:
     providers = {
         "fail": {
             "api_base_url": mock_url + "/v1",
@@ -81,7 +82,7 @@ def write_test_config(path: Path, mock_url: str, *, rate: dict[str, float] | Non
             "thinking_capability": 0.7,
             "capacity": 10,
             "timeout": 10.0,
-            "model_aliases": {"ok": "ok", "broken": "broken", "badjson": "badjson", "nousage": "nousage", "slowstream": "slowstream", "rf400": "rf400", "jsonstream": "jsonstream"},
+            "model_aliases": {"ok": "ok", "broken": "broken", "badjson": "badjson", "badnan": "badnan", "jsonprefix": "jsonprefix", "nousage": "nousage", "slowstream": "slowstream", "rf400": "rf400", "jsonstream": "jsonstream"},
         },
         "timeout": {
             "api_base_url": mock_url + "/v1",
@@ -89,7 +90,8 @@ def write_test_config(path: Path, mock_url: str, *, rate: dict[str, float] | Non
             "cost_per_million_tokens": 4.0,
             "thinking_capability": 0.6,
             "capacity": 10,
-            "timeout": 10.0,
+            # 故意远小于 http_pool.read_timeout(3s)：验证 provider 级超时真正生效
+            "timeout": 0.3,
             "model_aliases": {"slow": "timeout"},
         },
         "anthropic": {
@@ -114,6 +116,8 @@ def write_test_config(path: Path, mock_url: str, *, rate: dict[str, float] | Non
         {"name": "jsonstream", "provider": "ok", "routing_weight": 1.0},
         {"name": "slow", "provider": "timeout", "routing_weight": 1.0},
         {"name": "claude-ok", "provider": "anthropic", "routing_weight": 1.0},
+        {"name": "jsonprefix", "provider": "ok", "routing_weight": 1.0},
+        {"name": "badnan", "provider": "ok", "routing_weight": 1.0},
     ]
     cfg = {
         "server": {"host": "0.0.0.0", "port": 8000, "workers": 1, "log_level": "WARNING"},
@@ -131,9 +135,13 @@ def write_test_config(path: Path, mock_url: str, *, rate: dict[str, float] | Non
             "max_connections": 100, "max_keepalive": 20,
             "connect_timeout": 2.0, "read_timeout": 3.0,
         },
-        "api_keys": ["sk-test"],
+        "api_keys": api_keys if api_keys is not None else ["sk-test"],
         "providers": providers,
         "available_models": models,
+        "task_routing": {
+            "types": {"code": ["claude-ok", "ok"], "cheap": ["ok"]},
+            "tags": {"premium": ["claude-ok"], "fast": ["ok"]},
+        },
     }
     path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
 
@@ -177,7 +185,7 @@ def write_multi_provider_config(path: Path, mock_url: str) -> None:
             "capacity": 10,
             "timeout": 10.0,
             "structured_output": "json_schema",
-            "model_aliases": {"gpt-4o": "ok", "streamopt400": "streamopt400"},
+            "model_aliases": {"gpt-4o": "ok", "streamopt400": "streamopt400", "gpt-429": "err429"},
         },
         "deepseek": {
             "api_base_url": mock_url + "/v1",
@@ -212,7 +220,8 @@ def write_multi_provider_config(path: Path, mock_url: str) -> None:
             "cost_per_million_tokens": 0.0,
             "thinking_capability": 0.4,
             "capacity": 3,
-            "timeout": 10.0,
+            # 故意远小于 http_pool.read_timeout(3s)：验证 provider 级超时真正生效
+            "timeout": 0.3,
             "model_aliases": {"ollama-llama3": "timeout"},
         },
         "anthropic": {
@@ -223,12 +232,13 @@ def write_multi_provider_config(path: Path, mock_url: str) -> None:
             "capacity": 5,
             "timeout": 10.0,
             "structured_output": "none",
-            "model_aliases": {"claude-3-5-sonnet": "claude-3-5-sonnet", "claude-nousage": "claude-nousage", "claude-json": "claude-json"},
+            "model_aliases": {"claude-3-5-sonnet": "claude-3-5-sonnet", "claude-nousage": "claude-nousage", "claude-json": "claude-json", "claude-err500": "err500"},
         },
     }
     models = [
         {"name": "gpt-4o", "provider": "openai", "routing_weight": 1.0},
         {"name": "streamopt400", "provider": "openai", "routing_weight": 1.0},
+        {"name": "gpt-429", "provider": "openai", "routing_weight": 1.0},
         {"name": "deepseek-chat", "provider": "deepseek", "routing_weight": 1.0},
         {"name": "kimi-k2", "provider": "kimi", "routing_weight": 1.0},
         {"name": "qwen-max", "provider": "qwen", "routing_weight": 1.0},
@@ -236,6 +246,7 @@ def write_multi_provider_config(path: Path, mock_url: str) -> None:
         {"name": "claude-3-5-sonnet", "provider": "anthropic", "routing_weight": 1.0},
         {"name": "claude-nousage", "provider": "anthropic", "routing_weight": 1.0},
         {"name": "claude-json", "provider": "anthropic", "routing_weight": 1.0},
+        {"name": "claude-err500", "provider": "anthropic", "routing_weight": 1.0},
     ]
     cfg = {
         "server": {"host": "0.0.0.0", "port": 8000, "workers": 1, "log_level": "WARNING"},

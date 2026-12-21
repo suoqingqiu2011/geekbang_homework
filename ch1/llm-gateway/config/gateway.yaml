@@ -53,12 +53,18 @@ api_keys: []
 # 注意：长度 < 32 或使用默认弱口令时，GATEWAY_ENV=production 下网关将拒绝启动。
 #
 # 主体绑定写法（可选）：绑定后 user/project 以服务端为准，
-# budget_usd 为该 Key 的硬性单请求上限，客户端只能收紧不能放开。
+# budget_usd 为该 Key 的硬性预算上限（按 budget_period 周期累计），客户端只能收紧不能放开；
+# budget_period 为预算统计周期：all（默认，历史累计）| day | week | month，
+# 绑定配置了 budget_usd 时周期强制以服务端为准，客户端不能用不同周期绕开配额窗口。
+# 注意：绑定 Key 必须同时出现在准入名单中——设置了 GATEWAY_API_KEYS 时以环境变量为准
+#（.env.example 默认准入 sk-gateway-dev,sk-gateway-test），否则请求会返回 401 invalid_auth。
+# 本地验证示例（使用 .env.example 默认准入的 sk-gateway-test，保存后热更新生效）：
 # api_keys:
-#   - key: sk-team-a-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-#     user: team-a
-#     project: proj-a
-#     budget_usd: 0.05
+#   - key: sk-gateway-test
+#     user: team-day
+#     project: proj-day
+#     budget_usd: 2.0
+#     budget_period: day
 
 providers:
   deepseek:
@@ -114,8 +120,21 @@ providers:
     model_aliases:
       qwen-max: qwen-max
       qwen-plus: qwen-plus
+  glm:
+    api_base_url: https://open.bigmodel.cn/api/paas/v4
+    api_key_env: GLM_API_KEY
+    # 智谱 OpenAI 兼容端点；价格按 GLM-4-Plus 折算（5 元/百万 tokens ≈ $0.7/M）
+    cost_per_million_tokens: 0.7
+    cost_prompt_per_million_tokens: 0.7
+    cost_completion_per_million_tokens: 0.7
+    thinking_capability: 0.8
+    capacity: 10
+    timeout: 60.0
+    structured_output: json_object
+    model_aliases:
+      glm-4-plus: glm-4-plus
   anthropic:
-    api_base_url: https://api.anthropic.com
+    api_base_url: https://api.anthropic.com  #https://nextco.work
     api_key_env: ANTHROPIC_API_KEY
     cost_per_million_tokens: 15.0
     cost_prompt_per_million_tokens: 3.0
@@ -125,7 +144,8 @@ providers:
     timeout: 60.0
     structured_output: none  # 无原生 response_format，适配器用提示约束兜底
     model_aliases:
-      claude-3-5-sonnet: claude-3-5-sonnet-20241022
+      # 对外模型名保持不变；中转站已无 claude-3-5-sonnet-20241022，映射到已验证可用的 Claude 模型
+      claude-3-5-sonnet: claude-fable-5-2
   ollama:
     api_base_url: http://localhost:11434/v1
     # 本地服务无鉴权：不配置 api_key_env（避免无 Key 时构造非法空 Authorization 头）
@@ -162,9 +182,42 @@ available_models:
   - name: qwen-max
     provider: qwen
     routing_weight: 0.6
+  - name: glm-4-plus
+    provider: glm
+    routing_weight: 0.7
   - name: claude-3-5-sonnet
     provider: anthropic
     routing_weight: 0.9
   - name: ollama-llama3
     provider: ollama
     routing_weight: 0.3
+
+# 按任务选路（可选）：任务类型 / 任务标签 → 有序候选链（链内顺序即优先级）。
+# 请求显式传 model 时优先走该模型，不应用任务路由；
+# 未传 model 时按 task_type + task_tags 命中的链依次尝试（后续 fallback 也沿该链）；
+# 未配置或未命中任何链时回退到默认「成本 + 思考能力」评分路由。
+# 校验：链内模型必须已在 available_models 中声明，引用未声明模型会导致配置加载失败
+#（热更新时保留旧配置并告警，首次加载失败则网关拒绝启动）。
+task_routing:
+  types:
+    code:
+      - deepseek-chat
+      - glm-4-plus
+      - gpt-4o
+    summarize:
+      - glm-4-plus
+      - qwen-max
+      - deepseek-chat
+    reasoning:
+      - deepseek-reasoner
+      - claude-3-5-sonnet
+      - gpt-5
+  tags:
+    cheap:
+      - deepseek-chat
+      - glm-4-plus
+      - qwen-max
+    long_context:
+      - kimi-k2
+      - gpt-4o
+      - claude-3-5-sonnet

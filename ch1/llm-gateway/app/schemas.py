@@ -18,6 +18,9 @@ MAX_VARS_BYTES = 64_000              # template_vars 序列化后体积
 MAX_VARS_NODES = 500                 # template_vars 节点数
 MAX_VARS_DEPTH = 10                  # template_vars 嵌套深度
 
+# 预算统计周期：all=历史累计（默认）；day/week/month 按网关本地时区自然日/周（周一起）/月切分
+BudgetPeriod = Literal["all", "day", "week", "month"]
+
 
 def _count_nodes_and_depth(
     value: Any,
@@ -99,11 +102,16 @@ class ChatCompletionRequest(BaseModel):
     user: str = Field(default="anonymous", max_length=128)
     project: str = Field(default="default", max_length=128)
     budget_usd: float = 0.0              # 0 = 不限制（SPEC §5.2）
+    budget_period: BudgetPeriod = "all"  # 预算统计周期（本地时区自然日/周/月）
     trace_id: Optional[str] = Field(default=None, max_length=128)
     template_id: Optional[str] = Field(default=None, max_length=128)  # 提示词模板（SPEC §4.5）
     template_version: Optional[int] = Field(default=None, ge=1)  # None = 使用最新版本
     template_vars: dict[str, Any] = Field(default_factory=dict)
     thinking: bool = False               # 要求高思考能力（路由权重）
+    # 按任务选路：task_type 匹配 task_routing.types，task_tags 依次匹配 task_routing.tags；
+    # 仅在未显式指定 model 时生效（显式 model 始终优先）。
+    task_type: Optional[str] = Field(default=None, max_length=64)
+    task_tags: list[str] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def _check(self) -> "ChatCompletionRequest":
@@ -163,6 +171,16 @@ class ChatCompletionRequest(BaseModel):
         if len(v) > 64:
             raise ValueError("messages exceeds limit of 64")
         return v
+
+    @field_validator("task_tags")
+    @classmethod
+    def _task_tags(cls, v: list[str]) -> list[str]:
+        cleaned = [tag.strip() for tag in v]
+        if any(not tag for tag in cleaned):
+            raise ValueError("task_tags must be non-empty strings")
+        if any(len(tag) > 64 for tag in cleaned):
+            raise ValueError("each task tag must be <= 64 characters")
+        return cleaned
 
 
 class UsageOut(BaseModel):
