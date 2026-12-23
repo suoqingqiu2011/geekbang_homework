@@ -1,0 +1,1199 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-12-15T11:05:00.000+08:00",
+  "workspaces": [
+    {
+      "id": "ws-1",
+      "name": "agent-core 研发工作区"
+    },
+    {
+      "id": "ws-2",
+      "name": "sandbox 快速验证"
+    }
+  ],
+  "sessions": [
+    {
+      "id": "sess-main",
+      "workspaceId": "ws-1",
+      "title": "排查并修复支付回调超时",
+      "agent": "deepseek-harness",
+      "model": "deepseek-chat",
+      "status": "success",
+      "startTime": "2026-12-15T09:30:00.000+08:00",
+      "endTime": "2026-12-15T09:31:52.000+08:00",
+      "totalDurationMs": 112000,
+      "rounds": [
+        {
+          "round": 1,
+          "title": "定位支付回调超时原因",
+          "startTime": "2026-12-15T09:30:00.000+08:00",
+          "endTime": "2026-12-15T09:30:09.100+08:00",
+          "callIds": [
+            "c-main-01",
+            "c-main-02",
+            "c-main-03",
+            "c-main-04",
+            "c-main-05",
+            "c-main-06",
+            "c-main-07",
+            "c-main-08"
+          ]
+        },
+        {
+          "round": 2,
+          "title": "修复并验证回调处理逻辑",
+          "startTime": "2026-12-15T09:30:09.400+08:00",
+          "endTime": "2026-12-15T09:30:23.200+08:00",
+          "callIds": [
+            "c-main-09",
+            "c-main-10",
+            "c-main-11",
+            "c-main-12",
+            "c-main-13",
+            "c-main-14",
+            "c-main-15",
+            "c-main-16"
+          ]
+        },
+        {
+          "round": 3,
+          "title": "回归验证并总结",
+          "startTime": "2026-12-15T09:30:23.600+08:00",
+          "endTime": "2026-12-15T09:31:52.000+08:00",
+          "callIds": [
+            "c-main-17",
+            "c-main-18",
+            "c-main-19",
+            "c-main-20",
+            "c-main-21",
+            "c-main-22"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "id": "c-main-01",
+          "parentId": null,
+          "round": 1,
+          "turn": 1,
+          "seq": 1,
+          "type": "user",
+          "name": "用户输入",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:00.000+08:00",
+          "endTime": "2026-12-15T09:30:00.200+08:00",
+          "durationMs": 200,
+          "summary": "用户反馈支付回调偶发超时，请排查原因",
+          "preview": "支付回调最近偶发超时，请帮忙排查一下原因。",
+          "raw": {
+            "message": "支付回调最近偶发超时，请帮忙排查一下原因。",
+            "attachments": []
+          }
+        },
+        {
+          "id": "c-main-02",
+          "parentId": null,
+          "round": 1,
+          "turn": 2,
+          "seq": 2,
+          "type": "system",
+          "name": "上下文加载",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:00.250+08:00",
+          "endTime": "2026-12-15T09:30:00.400+08:00",
+          "durationMs": 150,
+          "summary": "加载会话上下文与工作区配置（1 个文件，2.4KB）",
+          "raw": {
+            "loadedFiles": [
+              "workspace.config.json"
+            ],
+            "bytes": 2458
+          }
+        },
+        {
+          "id": "c-main-03",
+          "parentId": null,
+          "round": 1,
+          "turn": 3,
+          "seq": 3,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:00.450+08:00",
+          "endTime": "2026-12-15T09:30:03.200+08:00",
+          "durationMs": 2750,
+          "summary": "模型分析问题并决定先读取支付回调处理代码",
+          "preview": "我先查看支付回调处理代码与相关日志，再定位超时原因。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "headers": {
+                "Authorization": "Bearer <REDACTED>"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "支付回调最近偶发超时，请帮忙排查一下原因。"
+                }
+              ]
+            },
+            "response": {
+              "content": "我先查看支付回调处理代码与相关日志，再定位超时原因。",
+              "finishReason": "tool_calls"
+            }
+          },
+          "tokenUsage": {
+            "input": 860,
+            "output": 210,
+            "total": 1070
+          },
+          "timing": {
+            "timeToFirstTokenMs": 420,
+            "generationMs": 2180,
+            "throughputTokPerSec": 96.3
+          }
+        },
+        {
+          "id": "c-main-04",
+          "parentId": "c-main-03",
+          "round": 1,
+          "turn": 4,
+          "seq": 4,
+          "type": "tool",
+          "name": "read_file",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:03.300+08:00",
+          "endTime": "2026-12-15T09:30:03.900+08:00",
+          "durationMs": 600,
+          "summary": "读取 pay_callback.py 第 1-180 行",
+          "preview": "def handle_callback(request): ...",
+          "raw": {
+            "tool": "read_file",
+            "arguments": {
+              "path": "pay_callback.py",
+              "startLine": 1,
+              "endLine": 180
+            },
+            "result": {
+              "lines": 180
+            }
+          }
+        },
+        {
+          "id": "c-main-05",
+          "parentId": "c-main-03",
+          "round": 1,
+          "turn": 5,
+          "seq": 5,
+          "type": "tool",
+          "name": "grep_search",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:03.350+08:00",
+          "endTime": "2026-12-15T09:30:04.150+08:00",
+          "durationMs": 800,
+          "summary": "检索回调超时相关日志关键字 timeout",
+          "preview": "logs/pay.log: 6 matches for timeout",
+          "raw": {
+            "tool": "grep_search",
+            "arguments": {
+              "pattern": "timeout",
+              "path": "logs/"
+            },
+            "result": {
+              "matches": 6
+            }
+          }
+        },
+        {
+          "id": "c-main-06",
+          "parentId": null,
+          "round": 1,
+          "turn": 6,
+          "seq": 6,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:04.300+08:00",
+          "endTime": "2026-12-15T09:30:06.900+08:00",
+          "durationMs": 2600,
+          "summary": "模型定位到未配置读超时，准备运行测试复现",
+          "preview": "回调处理未设置读超时，先运行现有测试复现超时用例。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "已读取 pay_callback.py 与 timeout 日志"
+                }
+              ]
+            },
+            "response": {
+              "content": "回调处理未设置读超时，先运行现有测试复现超时用例。",
+              "finishReason": "tool_calls"
+            }
+          },
+          "tokenUsage": {
+            "input": 1980,
+            "output": 260,
+            "total": 2240
+          },
+          "timing": {
+            "timeToFirstTokenMs": 510,
+            "generationMs": 1950,
+            "throughputTokPerSec": 112.8
+          }
+        },
+        {
+          "id": "c-main-07",
+          "parentId": "c-main-06",
+          "round": 1,
+          "turn": 7,
+          "seq": 7,
+          "type": "tool",
+          "name": "run_tests",
+          "status": "error",
+          "startTime": "2026-12-15T09:30:07.000+08:00",
+          "endTime": "2026-12-15T09:30:07.500+08:00",
+          "durationMs": 500,
+          "summary": "首次运行回调测试超时失败",
+          "preview": "{\"tool\":\"run_tests\",\"error\":\"timeout\"}",
+          "raw": {
+            "tool": "run_tests",
+            "arguments": {
+              "target": "tests/test_pay_callback.py"
+            },
+            "error": "timeout",
+            "elapsedMs": 500
+          },
+          "error": {
+            "code": "TOOL_TIMEOUT",
+            "message": "工具调用超时",
+            "detail": "run_tests 在 500ms 内未返回结果"
+          }
+        },
+        {
+          "id": "c-main-08",
+          "parentId": "c-main-06",
+          "round": 1,
+          "turn": 8,
+          "seq": 8,
+          "type": "tool",
+          "name": "run_tests",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:07.700+08:00",
+          "endTime": "2026-12-15T09:30:09.100+08:00",
+          "durationMs": 1400,
+          "summary": "重试运行回调测试，复现超时用例 1 个",
+          "preview": "1 failed: test_callback_timeout",
+          "raw": {
+            "tool": "run_tests",
+            "arguments": {
+              "target": "tests/test_pay_callback.py",
+              "retry": true
+            },
+            "result": {
+              "failed": 1,
+              "case": "test_callback_timeout"
+            }
+          }
+        },
+        {
+          "id": "c-main-09",
+          "parentId": null,
+          "round": 2,
+          "turn": 1,
+          "seq": 9,
+          "type": "user",
+          "name": "用户输入",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:09.400+08:00",
+          "endTime": "2026-12-15T09:30:09.700+08:00",
+          "durationMs": 300,
+          "summary": "用户补充：超时只在高峰时段出现，请同时检查重试配置",
+          "preview": "补充一下：超时只在高峰时段出现，请同时检查重试配置。",
+          "raw": {
+            "message": "补充一下：超时只在高峰时段出现，请同时检查重试配置。",
+            "attachments": []
+          }
+        },
+        {
+          "id": "c-main-10",
+          "parentId": null,
+          "round": 2,
+          "turn": 2,
+          "seq": 10,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:09.800+08:00",
+          "endTime": "2026-12-15T09:30:13.200+08:00",
+          "durationMs": 3400,
+          "summary": "模型生成修复方案：为支付回调增加读超时与重试配置",
+          "preview": "建议为支付回调增加读超时（3s）与指数退避重试，最多 3 次。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "headers": {
+                "Authorization": "Bearer <REDACTED>"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "补充一下：超时只在高峰时段出现，请同时检查重试配置。"
+                }
+              ]
+            },
+            "response": {
+              "content": "建议为支付回调增加读超时（3s）与指数退避重试，最多 3 次。",
+              "finishReason": "tool_calls"
+            },
+            "note": "示例配置中的凭据已脱敏：sk-****"
+          },
+          "tokenUsage": {
+            "input": 3240,
+            "output": 420,
+            "total": 3660
+          },
+          "timing": {
+            "timeToFirstTokenMs": 560,
+            "generationMs": 2840,
+            "throughputTokPerSec": 147.9
+          }
+        },
+        {
+          "id": "c-main-11",
+          "parentId": "c-main-10",
+          "round": 2,
+          "turn": 3,
+          "seq": 11,
+          "type": "tool",
+          "name": "apply_patch",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:13.300+08:00",
+          "endTime": "2026-12-15T09:30:13.900+08:00",
+          "durationMs": 600,
+          "summary": "修改 pay_callback.py：新增 timeout=3s 与指数退避重试",
+          "preview": "+ timeout=3.0\n+ max_retries=3",
+          "raw": {
+            "tool": "apply_patch",
+            "arguments": {
+              "file": "pay_callback.py"
+            },
+            "result": {
+              "changedLines": 18
+            }
+          }
+        },
+        {
+          "id": "c-main-12",
+          "parentId": "c-main-10",
+          "round": 2,
+          "turn": 4,
+          "seq": 12,
+          "type": "tool",
+          "name": "read_file",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:13.350+08:00",
+          "endTime": "2026-12-15T09:30:14.150+08:00",
+          "durationMs": 800,
+          "summary": "读取 pay_callback.py 修改后的回调注册片段",
+          "raw": {
+            "tool": "read_file",
+            "arguments": {
+              "path": "pay_callback.py",
+              "startLine": 40,
+              "endLine": 82
+            },
+            "result": {
+              "lines": 43
+            }
+          }
+        },
+        {
+          "id": "c-main-13",
+          "parentId": null,
+          "round": 2,
+          "turn": 5,
+          "seq": 13,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:14.300+08:00",
+          "endTime": "2026-12-15T09:30:17.800+08:00",
+          "durationMs": 3500,
+          "summary": "模型检查修改并决定运行单测与静态检查",
+          "preview": "修改无误，接下来运行支付模块单测与静态检查。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "已读取修改后的 pay_callback.py"
+                }
+              ]
+            },
+            "response": {
+              "content": "修改无误，接下来运行支付模块单测与静态检查。",
+              "finishReason": "tool_calls"
+            }
+          },
+          "tokenUsage": {
+            "input": 4120,
+            "output": 510,
+            "total": 4630
+          },
+          "timing": {
+            "timeToFirstTokenMs": 610,
+            "generationMs": 2890,
+            "throughputTokPerSec": 176.5
+          }
+        },
+        {
+          "id": "c-main-14",
+          "parentId": "c-main-13",
+          "round": 2,
+          "turn": 6,
+          "seq": 14,
+          "type": "tool",
+          "name": "run_tests",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:17.900+08:00",
+          "endTime": "2026-12-15T09:30:20.400+08:00",
+          "durationMs": 2500,
+          "summary": "运行支付模块单测，42 个用例全部通过",
+          "raw": {
+            "tool": "run_tests",
+            "arguments": {
+              "suite": "pay_unit"
+            },
+            "result": {
+              "passed": 42,
+              "failed": 0
+            }
+          }
+        },
+        {
+          "id": "c-main-15",
+          "parentId": "c-main-13",
+          "round": 2,
+          "turn": 7,
+          "seq": 15,
+          "type": "tool",
+          "name": "run_lint",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:17.950+08:00",
+          "endTime": "2026-12-15T09:30:19.350+08:00",
+          "durationMs": 1400,
+          "summary": "执行 ruff 静态检查，无告警",
+          "raw": {
+            "tool": "run_lint",
+            "arguments": {
+              "target": "pay_callback.py"
+            },
+            "result": {
+              "warnings": 0
+            }
+          }
+        },
+        {
+          "id": "c-main-16",
+          "parentId": null,
+          "round": 2,
+          "turn": 8,
+          "seq": 16,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:20.600+08:00",
+          "endTime": "2026-12-15T09:30:23.200+08:00",
+          "durationMs": 2600,
+          "summary": "模型确认修复通过，准备汇总变更并进入回归验证",
+          "preview": "单测与静态检查均通过，准备进入回归验证。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "单测 42 个通过，ruff 无告警"
+                }
+              ]
+            },
+            "response": {
+              "content": "单测与静态检查均通过，准备进入回归验证。",
+              "finishReason": "stop"
+            }
+          },
+          "tokenUsage": {
+            "input": 2860,
+            "output": 330,
+            "total": 3190
+          },
+          "timing": {
+            "timeToFirstTokenMs": 480,
+            "generationMs": 2120,
+            "throughputTokPerSec": 155.7
+          }
+        },
+        {
+          "id": "c-main-17",
+          "parentId": null,
+          "round": 3,
+          "turn": 1,
+          "seq": 17,
+          "type": "system",
+          "name": "上下文压缩",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:23.600+08:00",
+          "endTime": "2026-12-15T09:30:24.000+08:00",
+          "durationMs": 400,
+          "summary": "整理第 2 轮修复记录与测试结果，生成回归清单",
+          "raw": {
+            "keptMessages": 6,
+            "summaryTokens": 180
+          }
+        },
+        {
+          "id": "c-main-18",
+          "parentId": null,
+          "round": 3,
+          "turn": 2,
+          "seq": 18,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:24.100+08:00",
+          "endTime": "2026-12-15T09:30:28.200+08:00",
+          "durationMs": 4100,
+          "summary": "模型制定回归验证计划并请求执行集成测试",
+          "preview": "接下来执行支付回归集成测试，并检查测试日志是否仍有超时告警。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "headers": {
+                "Authorization": "Bearer <REDACTED>"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "进入回归验证阶段"
+                }
+              ]
+            },
+            "response": {
+              "content": "接下来执行支付回归集成测试，并检查测试日志是否仍有超时告警。",
+              "finishReason": "tool_calls"
+            }
+          },
+          "tokenUsage": {
+            "input": 5210,
+            "output": 640,
+            "total": 5850
+          },
+          "timing": {
+            "timeToFirstTokenMs": 700,
+            "generationMs": 3400,
+            "throughputTokPerSec": 188.2
+          }
+        },
+        {
+          "id": "c-main-19",
+          "parentId": "c-main-18",
+          "round": 3,
+          "turn": 3,
+          "seq": 19,
+          "type": "tool",
+          "name": "run_tests",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:28.300+08:00",
+          "endTime": "2026-12-15T09:30:33.600+08:00",
+          "durationMs": 5300,
+          "summary": "执行支付回归集成测试，18 个用例全部通过",
+          "raw": {
+            "tool": "run_tests",
+            "arguments": {
+              "suite": "pay_regression"
+            },
+            "result": {
+              "passed": 18,
+              "failed": 0
+            }
+          }
+        },
+        {
+          "id": "c-main-20",
+          "parentId": "c-main-18",
+          "round": 3,
+          "turn": 4,
+          "seq": 20,
+          "type": "tool",
+          "name": "read_log",
+          "status": "success",
+          "startTime": "2026-12-15T09:30:28.350+08:00",
+          "endTime": "2026-12-15T09:30:30.150+08:00",
+          "durationMs": 1800,
+          "summary": "读取集成测试日志，确认无超时告警",
+          "raw": {
+            "tool": "read_log",
+            "arguments": {
+              "path": "logs/pay_regression.log"
+            },
+            "result": {
+              "timeoutWarnings": 0
+            }
+          }
+        },
+        {
+          "id": "c-main-21",
+          "parentId": null,
+          "round": 3,
+          "turn": 5,
+          "seq": 21,
+          "type": "user",
+          "name": "用户输入",
+          "status": "success",
+          "startTime": "2026-12-15T09:31:48.500+08:00",
+          "endTime": "2026-12-15T09:31:50.000+08:00",
+          "durationMs": 1500,
+          "summary": "用户确认回归通过并同意生成修复总结",
+          "preview": "确认通过，可以生成总结。",
+          "raw": {
+            "message": "确认通过，可以生成总结。",
+            "attachments": []
+          }
+        },
+        {
+          "id": "c-main-22",
+          "parentId": null,
+          "round": 3,
+          "turn": 6,
+          "seq": 22,
+          "type": "system",
+          "name": "会话收尾",
+          "status": "success",
+          "startTime": "2026-12-15T09:31:50.200+08:00",
+          "endTime": "2026-12-15T09:31:52.000+08:00",
+          "durationMs": 1800,
+          "summary": "写入会话摘要并结束本次对话",
+          "raw": {
+            "summaryWritten": true,
+            "rounds": 3
+          }
+        }
+      ]
+    },
+    {
+      "id": "sess-error",
+      "workspaceId": "ws-1",
+      "title": "同步库存数据并处理批量写入",
+      "agent": "deepseek-harness",
+      "model": "deepseek-chat",
+      "status": "failed",
+      "startTime": "2026-12-15T10:15:00.000+08:00",
+      "endTime": "2026-12-15T10:15:18.000+08:00",
+      "totalDurationMs": 18000,
+      "rounds": [
+        {
+          "round": 1,
+          "title": "检查库存同步任务",
+          "startTime": "2026-12-15T10:15:00.000+08:00",
+          "endTime": "2026-12-15T10:15:07.400+08:00",
+          "callIds": [
+            "c-err-01",
+            "c-err-02",
+            "c-err-03",
+            "c-err-04",
+            "c-err-05"
+          ]
+        },
+        {
+          "round": 2,
+          "title": "批量写入并处理失败",
+          "startTime": "2026-12-15T10:15:07.700+08:00",
+          "endTime": "2026-12-15T10:15:18.000+08:00",
+          "callIds": [
+            "c-err-06",
+            "c-err-07",
+            "c-err-08",
+            "c-err-09",
+            "c-err-10"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "id": "c-err-01",
+          "parentId": null,
+          "round": 1,
+          "turn": 1,
+          "seq": 1,
+          "type": "user",
+          "name": "用户输入",
+          "status": "success",
+          "startTime": "2026-12-15T10:15:00.000+08:00",
+          "endTime": "2026-12-15T10:15:00.200+08:00",
+          "durationMs": 200,
+          "summary": "用户要求把华东仓库存数据同步到本地并完成批量写入",
+          "preview": "把华东仓的库存数据同步下来，并批量写入本地库。",
+          "raw": {
+            "message": "把华东仓的库存数据同步下来，并批量写入本地库。",
+            "attachments": []
+          }
+        },
+        {
+          "id": "c-err-02",
+          "parentId": null,
+          "round": 1,
+          "turn": 2,
+          "seq": 2,
+          "type": "system",
+          "name": "上下文加载",
+          "status": "success",
+          "startTime": "2026-12-15T10:15:00.250+08:00",
+          "endTime": "2026-12-15T10:15:00.400+08:00",
+          "durationMs": 150,
+          "summary": "加载同步任务配置与数据源连接信息（已脱敏）",
+          "raw": {
+            "loadedFiles": [
+              "sync.config.json"
+            ],
+            "credentials": "Bearer <REDACTED>"
+          }
+        },
+        {
+          "id": "c-err-03",
+          "parentId": null,
+          "round": 1,
+          "turn": 3,
+          "seq": 3,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T10:15:00.450+08:00",
+          "endTime": "2026-12-15T10:15:03.100+08:00",
+          "durationMs": 2650,
+          "summary": "模型决定先读取库存表结构再拉取增量数据",
+          "preview": "先确认 inventory 表结构，再拉取华东仓增量库存。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "headers": {
+                "Authorization": "Bearer <REDACTED>"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "把华东仓的库存数据同步下来，并批量写入本地库。"
+                }
+              ]
+            },
+            "response": {
+              "content": "先确认 inventory 表结构，再拉取华东仓增量库存。",
+              "finishReason": "tool_calls"
+            }
+          },
+          "tokenUsage": {
+            "input": 740,
+            "output": 180,
+            "total": 920
+          },
+          "timing": {
+            "timeToFirstTokenMs": 400,
+            "generationMs": 2150,
+            "throughputTokPerSec": 83.7
+          }
+        },
+        {
+          "id": "c-err-04",
+          "parentId": "c-err-03",
+          "round": 1,
+          "turn": 4,
+          "seq": 4,
+          "type": "tool",
+          "name": "read_schema",
+          "status": "success",
+          "startTime": "2026-12-15T10:15:03.200+08:00",
+          "endTime": "2026-12-15T10:15:03.700+08:00",
+          "durationMs": 500,
+          "summary": "读取 inventory 表结构，共 12 个字段",
+          "raw": {
+            "tool": "read_schema",
+            "arguments": {
+              "table": "inventory"
+            },
+            "result": {
+              "columns": 12
+            }
+          }
+        },
+        {
+          "id": "c-err-05",
+          "parentId": "c-err-03",
+          "round": 1,
+          "turn": 5,
+          "seq": 5,
+          "type": "tool",
+          "name": "fetch_inventory",
+          "status": "success",
+          "startTime": "2026-12-15T10:15:03.800+08:00",
+          "endTime": "2026-12-15T10:15:07.400+08:00",
+          "durationMs": 3600,
+          "summary": "拉取华东仓增量库存记录 5,000 条",
+          "raw": {
+            "tool": "fetch_inventory",
+            "arguments": {
+              "warehouse": "east-china",
+              "incremental": true
+            },
+            "result": {
+              "rows": 5000
+            }
+          }
+        },
+        {
+          "id": "c-err-06",
+          "parentId": null,
+          "round": 2,
+          "turn": 1,
+          "seq": 6,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T10:15:07.700+08:00",
+          "endTime": "2026-12-15T10:15:10.300+08:00",
+          "durationMs": 2600,
+          "summary": "模型生成批量写入计划并调用写入工具",
+          "preview": "数据已拉取，开始批量写入本地库存表。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "已拉取 5000 条增量库存记录"
+                }
+              ]
+            },
+            "response": {
+              "content": "数据已拉取，开始批量写入本地库存表。",
+              "finishReason": "tool_calls"
+            }
+          },
+          "tokenUsage": {
+            "input": 1320,
+            "output": 240,
+            "total": 1560
+          },
+          "timing": {
+            "timeToFirstTokenMs": 450,
+            "generationMs": 2050,
+            "throughputTokPerSec": 117.1
+          }
+        },
+        {
+          "id": "c-err-07",
+          "parentId": "c-err-06",
+          "round": 2,
+          "turn": 2,
+          "seq": 7,
+          "type": "tool",
+          "name": "bulk_upsert",
+          "status": "error",
+          "startTime": "2026-12-15T10:15:10.400+08:00",
+          "endTime": "2026-12-15T10:15:13.900+08:00",
+          "durationMs": 3500,
+          "summary": "批量写入超时失败，未写入任何记录",
+          "preview": "{\"tool\":\"bulk_upsert\",\"error\":\"write timeout\"}",
+          "raw": {
+            "tool": "bulk_upsert",
+            "arguments": {
+              "table": "inventory",
+              "rows": 5000
+            },
+            "error": "write timeout"
+          },
+          "error": {
+            "code": "DB_WRITE_TIMEOUT",
+            "message": "批量写入超时",
+            "detail": "bulk_upsert 在 3500ms 内未完成，已写入 0 条"
+          }
+        },
+        {
+          "id": "c-err-08",
+          "parentId": "c-err-06",
+          "round": 2,
+          "turn": 3,
+          "seq": 8,
+          "type": "tool",
+          "name": "read_log",
+          "status": "success",
+          "startTime": "2026-12-15T10:15:14.000+08:00",
+          "endTime": "2026-12-15T10:15:15.600+08:00",
+          "durationMs": 1600,
+          "summary": "读取写入任务日志，确认连接池耗尽",
+          "raw": {
+            "tool": "read_log",
+            "arguments": {
+              "path": "logs/sync_task.log"
+            },
+            "result": {
+              "reason": "connection pool exhausted"
+            }
+          }
+        },
+        {
+          "id": "c-err-09",
+          "parentId": null,
+          "round": 2,
+          "turn": 4,
+          "seq": 9,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T10:15:15.800+08:00",
+          "endTime": "2026-12-15T10:15:17.600+08:00",
+          "durationMs": 1800,
+          "summary": "模型判断连接池不足导致写入超时，建议缩小批次重试",
+          "preview": "连接池已耗尽，建议将批次缩小到 500 条后重试。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "写入超时，日志显示连接池耗尽"
+                }
+              ]
+            },
+            "response": {
+              "content": "连接池已耗尽，建议将批次缩小到 500 条后重试。",
+              "finishReason": "tool_calls"
+            }
+          },
+          "tokenUsage": {
+            "input": 1620,
+            "output": 200,
+            "total": 1820
+          },
+          "timing": {
+            "timeToFirstTokenMs": 380,
+            "generationMs": 1360,
+            "throughputTokPerSec": 147.1
+          }
+        },
+        {
+          "id": "c-err-10",
+          "parentId": "c-err-09",
+          "round": 2,
+          "turn": 5,
+          "seq": 10,
+          "type": "tool",
+          "name": "bulk_upsert",
+          "status": "error",
+          "startTime": "2026-12-15T10:15:17.700+08:00",
+          "endTime": "2026-12-15T10:15:18.000+08:00",
+          "durationMs": 300,
+          "summary": "缩小批次重试仍超时，会话以失败结束",
+          "raw": {
+            "tool": "bulk_upsert",
+            "arguments": {
+              "table": "inventory",
+              "rows": 500,
+              "retry": true
+            },
+            "error": "write timeout"
+          },
+          "error": {
+            "code": "DB_WRITE_TIMEOUT",
+            "message": "批量写入超时",
+            "detail": "缩小批次重试仍在 300ms 内超时"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sess-quick",
+      "workspaceId": "ws-2",
+      "title": "查询北京今日天气",
+      "agent": "deepseek-harness",
+      "model": "deepseek-chat",
+      "status": "running",
+      "startTime": "2026-12-15T11:00:00.000+08:00",
+      "endTime": "2026-12-15T11:00:04.000+08:00",
+      "totalDurationMs": 4000,
+      "rounds": [
+        {
+          "round": 1,
+          "title": "查询并回复天气",
+          "startTime": "2026-12-15T11:00:00.000+08:00",
+          "endTime": "2026-12-15T11:00:04.000+08:00",
+          "callIds": [
+            "c-quick-01",
+            "c-quick-02",
+            "c-quick-03",
+            "c-quick-04",
+            "c-quick-05"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "id": "c-quick-01",
+          "parentId": null,
+          "round": 1,
+          "turn": 1,
+          "seq": 1,
+          "type": "user",
+          "name": "用户输入",
+          "status": "success",
+          "startTime": "2026-12-15T11:00:00.000+08:00",
+          "endTime": "2026-12-15T11:00:00.150+08:00",
+          "durationMs": 150,
+          "summary": "用户询问北京今天天气情况",
+          "preview": "北京今天天气怎么样？",
+          "raw": {
+            "message": "北京今天天气怎么样？",
+            "attachments": []
+          }
+        },
+        {
+          "id": "c-quick-02",
+          "parentId": null,
+          "round": 1,
+          "turn": 2,
+          "seq": 2,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T11:00:00.200+08:00",
+          "endTime": "2026-12-15T11:00:01.800+08:00",
+          "durationMs": 1600,
+          "summary": "模型决定调用天气工具查询北京当日天气",
+          "preview": "我来帮你查询北京今天的天气。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "headers": {
+                "Authorization": "Bearer <REDACTED>"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "北京今天天气怎么样？"
+                }
+              ]
+            },
+            "response": {
+              "content": "我来帮你查询北京今天的天气。",
+              "finishReason": "tool_calls"
+            }
+          },
+          "tokenUsage": {
+            "input": 96,
+            "output": 42,
+            "total": 138
+          },
+          "timing": {
+            "timeToFirstTokenMs": 320,
+            "generationMs": 1280,
+            "throughputTokPerSec": 32.8
+          }
+        },
+        {
+          "id": "c-quick-03",
+          "parentId": "c-quick-02",
+          "round": 1,
+          "turn": 3,
+          "seq": 3,
+          "type": "tool",
+          "name": "get_weather",
+          "status": "success",
+          "startTime": "2026-12-15T11:00:01.900+08:00",
+          "endTime": "2026-12-15T11:00:02.900+08:00",
+          "durationMs": 1000,
+          "summary": "调用天气工具查询北京天气，返回晴 6℃",
+          "raw": {
+            "tool": "get_weather",
+            "arguments": {
+              "city": "北京"
+            },
+            "result": {
+              "condition": "晴",
+              "temperature": "6℃"
+            }
+          }
+        },
+        {
+          "id": "c-quick-04",
+          "parentId": null,
+          "round": 1,
+          "turn": 4,
+          "seq": 4,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "success",
+          "startTime": "2026-12-15T11:00:03.000+08:00",
+          "endTime": "2026-12-15T11:00:03.900+08:00",
+          "durationMs": 900,
+          "summary": "模型整理天气结果并开始生成回复",
+          "preview": "北京今天晴，气温约 6℃，适合出行。",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "get_weather 返回：晴 6℃"
+                }
+              ]
+            },
+            "response": {
+              "content": "北京今天晴，气温约 6℃，适合出行。",
+              "finishReason": "stop"
+            }
+          },
+          "tokenUsage": {
+            "input": 168,
+            "output": 36,
+            "total": 204
+          },
+          "timing": {
+            "timeToFirstTokenMs": 260,
+            "generationMs": 640,
+            "throughputTokPerSec": 56.3
+          }
+        },
+        {
+          "id": "c-quick-05",
+          "parentId": null,
+          "round": 1,
+          "turn": 5,
+          "seq": 5,
+          "type": "llm",
+          "name": "deepseek-chat",
+          "status": "running",
+          "startTime": "2026-12-15T11:00:03.900+08:00",
+          "summary": "模型正在生成最终天气回复（进行中）",
+          "preview": "正在补充穿衣建议与出行提示…",
+          "raw": {
+            "request": {
+              "model": "deepseek-chat",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "请补充穿衣建议"
+                }
+              ]
+            },
+            "response": {
+              "content": "正在补充穿衣建议与出行提示…",
+              "finishReason": null
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

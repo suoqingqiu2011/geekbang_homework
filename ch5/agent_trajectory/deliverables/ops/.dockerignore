@@ -1,0 +1,28 @@
+# 通用
+**/.git
+**/.gitignore
+**/.env
+**/.env.*
+**/*.md
+
+# 前端
+frontend/node_modules
+frontend/dist
+frontend/.vite
+frontend/coverage
+
+# 后端
+backend/.venv
+backend/__pycache__
+backend/**/__pycache__
+backend/**/*.pyc
+backend/.pytest_cache
+backend/.ruff_cache
+backend/.env
+backend/.env.*
+backend/tests
+backend/data/imported/*.json
+
+# 运维与文档
+ops/README.md
+sql

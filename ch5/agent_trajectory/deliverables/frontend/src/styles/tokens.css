@@ -1,0 +1,142 @@
+/*
+ * 设计令牌（Design Tokens）
+ * 视觉基线：对齐参考界面的浅色现代 AI 工作台风格
+ *   - 画布：白色主区 + #f7f9fa 侧栏 / 次级表面
+ *   - 强调色：低饱和品牌蓝（#456ce2），用于主按钮、选中态与激活标签下划线
+ *   - 类型 / 状态：柔和粉彩徽标底 + 高饱和图形色
+ *   - 圆角：8 / 10 / 14 / 18px 递进，细边框 + 轻阴影替代重描边
+ * 约束：浅色主题；系统字体栈；不引用任何外部字体/图片/图标资源。
+ */
+:root {
+  color-scheme: light;
+
+  /* ===== 强调色（品牌蓝） ===== */
+  --color-accent: #456ce2;
+  --color-accent-hover: #3558c9;
+  --color-accent-text: #2f55d4;
+  --color-accent-soft: #eef3ff;
+  --color-accent-border: rgba(69, 108, 226, 0.45);
+
+  /* ===== 类型色（语义固定：图标、色块、甘特条、圆点、强调边框） ===== */
+  --color-type-user: #587ce4;
+  --color-type-llm: #7a5cae;
+  --color-type-tool: #d9772b;
+  --color-type-system: #7c828c;
+
+  /* 类型文字色（粉彩底 ≥4.5:1） */
+  --color-type-user-text: #2f55d4;
+  --color-type-llm-text: #6a4a96;
+  --color-type-tool-text: #a3540e;
+  --color-type-system-text: #565b63;
+
+  /* 类型粉彩底 / 描边 */
+  --color-type-user-bg: #dce4fc;
+  --color-type-llm-bg: #eae2f4;
+  --color-type-tool-bg: #fcf1dd;
+  --color-type-system-bg: #f1f3f5;
+  --color-type-tool-border: #b45a12;
+
+  /* ===== 状态色（语义固定） ===== */
+  --color-status-success: #2f9e5b;
+  --color-status-error: #e5484d;
+  --color-status-cancelled: #9ca3aa;
+  --color-status-running: #456ce2;
+
+  --color-status-success-text: #1c7a43;
+  --color-status-error-text: #c0262f;
+  --color-status-cancelled-text: #5f6672;
+  --color-status-running-text: #2f55d4;
+
+  --color-status-success-bg: #e3f6ea;
+  --color-status-error-bg: #fdecec;
+  --color-status-cancelled-bg: #f1f3f5;
+  --color-status-running-bg: #eaf0ff;
+
+  /* ===== 背景、表面、边框与文字 ===== */
+  --color-bg: #ffffff;
+  --color-bg-subtle: #f7f9fa;
+  --color-bg-hover: #f0f2f5;
+  --color-bg-active: #e7e9ed;
+  --color-bg-selected: #eef3ff;
+  --color-bg-overlay: rgba(15, 23, 42, 0.32);
+
+  --color-border: #e5e7eb;
+  --color-border-strong: #d5d9e0;
+  --color-border-subtle: #eef0f3;
+  --color-divider: #f0f1f4;
+
+  --color-text-primary: #16181d;
+  --color-text-secondary: #5f6672;
+  --color-text-tertiary: #858c96;
+  --color-text-inverse: #ffffff;
+  --color-text-link: #2f55d4;
+  --color-focus: #456ce2;
+
+  /* ===== 告警色（非阻断校验告警） ===== */
+  --color-warning: #e0a63a;
+  --color-warning-text: #96610a;
+  --color-warning-bg: #fdf5e3;
+
+  /* ===== 间距刻度 ===== */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* ===== 圆角与边框 ===== */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-pill: 999px;
+  --border-width: 1px;
+
+  /* ===== 阴影 ===== */
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px rgba(16, 24, 40, 0.05);
+  --shadow-md: 0 10px 30px rgba(16, 24, 40, 0.1), 0 2px 6px rgba(16, 24, 40, 0.04);
+
+  /* ===== 层级 ===== */
+  --z-sticky: 10;
+  --z-tooltip: 30;
+  --z-drawer: 60;
+  --z-modal: 100;
+  --z-toast: 120;
+
+  /* ===== 动效 ===== */
+  --transition-fast: 140ms ease;
+  --transition-base: 180ms ease;
+
+  /* ===== 字体与排版 ===== */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono',
+    'Courier New', monospace;
+
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-md: 13px;
+  --font-size-lg: 14px;
+  --font-size-xl: 16px;
+  --font-size-2xl: 20px;
+
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  /* ===== 三栏布局基线与关键尺寸 ===== */
+  --layout-sidebar-width: 260px;
+  --layout-sidebar-width-md: 232px;
+  --layout-sidebar-width-sm: 220px;
+  --layout-detail-width: 380px;
+  --layout-detail-width-md: 320px;
+  --layout-main-min-width: 640px;
+  --layout-main-min-width-narrow: 720px;
+  --layout-gantt-width: 34%;
+  --layout-gantt-min-width: 160px;
+  --row-height: 38px;
+  --stats-bar-height: 56px;
+}

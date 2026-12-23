@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+data/imported/*.json
+!data/imported/.gitkeep
+htmlcov/
+.coverage
