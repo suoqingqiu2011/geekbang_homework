@@ -18,12 +18,12 @@ def test_a1_denied_call_is_traceable_with_rule_and_actor(tmp_path):
         tool_call_id="call-1",
         actor="harness",
         decision="deny",
-        rule="repeat_limit",
+        rule="repeat_limit_cumulative",
         detail={"tool": "read_file"},
     )
     trace = log.trace("call-1")
     assert len(trace) == 1
-    assert trace[0]["rule"] == "repeat_limit"
+    assert trace[0]["rule"] == "repeat_limit_cumulative"
     assert trace[0]["actor"] == "harness"
     assert trace[0]["tool_call_id"] == "call-1"
     ok, message = log.verify()
@@ -99,7 +99,7 @@ def test_step_error_is_audited_when_gate_denies(workspace):
 def test_tampering_breaks_verification(tmp_path):
     path = tmp_path / "audit.jsonl"
     log = AuditLog(path)
-    log.append("gate.decision", "run-1", tool_call_id="c1", decision="deny", rule="repeat_limit")
+    log.append("gate.decision", "run-1", tool_call_id="c1", decision="deny", rule="repeat_limit_cumulative")
     log.append("gate.decision", "run-1", tool_call_id="c2", decision="allow", rule="allowed")
 
     lines = path.read_text(encoding="utf-8").splitlines()

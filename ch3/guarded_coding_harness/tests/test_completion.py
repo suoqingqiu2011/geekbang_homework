@@ -87,6 +87,7 @@ def test_h1_final_answer_without_evidence_is_rejected(workspace):
     result = harness.run("修复 add")
     assert result.status != "completed"
     assert result.stop_reason in {"max_steps", "budget_exceeded"}
+    assert result.output is None
     assert harness.state.evidence() == []
 
 

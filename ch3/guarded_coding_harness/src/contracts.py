@@ -431,13 +431,3 @@ def normalize_arguments(arguments: Any) -> dict[str, Any]:
 def call_signature(tool_name: str, arguments: Any) -> str:
     body = {"tool": tool_name, "arguments": normalize_arguments(arguments)}
     return "sig:" + sha256_text(canonical_json(body))
-
-
-def _coerce(value: Any, enum_type: type[Enum]) -> Any:
-    if isinstance(value, enum_type):
-        return value
-    return enum_type(value)
-
-
-def error_payload(error: StructuredError) -> dict[str, Any]:
-    return {"ok": False, "error": error.to_dict()}

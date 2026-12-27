@@ -17,7 +17,16 @@ from conftest import (
     make_harness,
     read,
 )
-from contracts import RunStatus, StopReason, UnknownResult, WorkspaceChanged, call_signature
+from contracts import (
+    ActionRequest,
+    Decision,
+    RunStatus,
+    StopReason,
+    UnknownResult,
+    WorkspaceChanged,
+    call_signature,
+    sha256_file,
+)
 from harness import GuardedHarness, HarnessPolicy
 from sandbox import is_process_alive
 
@@ -37,9 +46,12 @@ def test_successful_run_uses_fresh_evidence_and_completes(workspace):
     result = harness.run("修复 add")
     assert result.status == "completed", result.message
     assert result.stop_reason == "completed"
+    assert result.output is not None
+    assert result.raw_output == result.output
     latest = harness.state.latest_evidence("target")
     assert latest is not None
     assert latest["payload"]["returncode"] == 0
+    assert harness.sandbox.recent_pid is None
 
 
 def test_h2_stale_evidence_blocks_completion(workspace):
@@ -72,11 +84,12 @@ def test_h3_budget_stop_has_explicit_reason(workspace):
         ],
         max_tool_calls=2,
         max_steps=5,
-        repeat_limit=10,
+        repeat_limit_write=10,
     )
     result = harness.run("触发预算")
     assert result.status == "failed"
     assert result.stop_reason == StopReason.BUDGET_EXCEEDED.value
+    assert result.output is None
 
 
 def test_c1_checkpoint_after_every_safe_step(workspace):
@@ -105,7 +118,7 @@ def test_c2_unknown_write_requires_reconcile_then_release(workspace):
     from contracts import sha256_file
 
     pre = sha256_file(target)
-    target.write_text(SAMPLE_SOURCE_PATCHED, encoding="utf-8")
+    target.write_text(SAMPLE_SOURCE_PATCHED, encoding="utf-8", newline="\n")
     harness1.state.write_intent(
         signature,
         tool_call_id="call-c2",
@@ -126,16 +139,62 @@ def test_c2_unknown_write_requires_reconcile_then_release(workspace):
     assert harness2.state.open_writes()
 
     # 现场与执行前一致时，人工结论 not_executed 才能成立。
-    target.write_text(SAMPLE_SOURCE, encoding="utf-8")
+    target.write_text(SAMPLE_SOURCE, encoding="utf-8", newline="\n")
     outcome = harness2.reconcile({"call-c2": "not_executed"}, actor="ops", note="已核对")
     assert signature in outcome["resolved"]
     assert harness2.state.ledger_applied(signature) is False
     assert not harness2.state.open_writes()
 
 
+def test_c2_real_crash_after_write_then_reconcile_and_resume(workspace):
+    from contracts import call_signature, sha256_file
+
+    target = workspace / "src" / "app.py"
+    harness1, _ = make_harness(workspace, [])
+    harness1.state.reset_state("写入后崩溃", harness1.policy.limits())
+    harness1.state.begin_session()
+    pre_fingerprint = harness1.sandbox.fingerprint()
+    harness1.state.data["fingerprint"] = pre_fingerprint
+    signature = call_signature("write_file", {"path": "src/app.py", "content": SAMPLE_SOURCE_PATCHED})
+    harness1.state.write_intent(
+        signature,
+        tool_call_id="call-crash",
+        target="src/app.py",
+        pre_sha256=sha256_file(target),
+        session=harness1.state.session,
+        step=1,
+    )
+    harness1.state.data["step"] = 1
+    harness1.state.save()
+    harness1.checkpoints.save(harness1.state.snapshot(), step=1, boundary="write-intent")
+
+    # 模拟 _atomic_write 已落盘、结果尚未写回：存档指纹仍是写入前版本。
+    target.write_text(SAMPLE_SOURCE_PATCHED, encoding="utf-8", newline="\n")
+
+    model = ScriptedModel([call("run_test", scope="target"), call("final_answer", answer="已修复")])
+    harness2 = GuardedHarness(workspace, model, policy=harness1.policy)
+    with pytest.raises(UnknownResult):
+        harness2.resume()
+    assert harness2.state.status == "waiting_reconcile"
+    assert harness2.state.data.get("stop_reason") == StopReason.UNKNOWN_RESULT.value
+    assert harness2.state.open_writes()
+
+    outcome = harness2.reconcile({signature: "executed"}, actor="ops", note="确认写入已落盘")
+    assert signature in outcome["resolved"]
+    assert not harness2.state.open_writes()
+    assert harness2.state.ledger_applied(signature) is True
+    assert harness2.state.data["fingerprint"] == harness2.sandbox.fingerprint()
+    assert harness2.state.data["fingerprint"] != pre_fingerprint
+    assert read(target) == SAMPLE_SOURCE_PATCHED
+
+    resumed = harness2.resume()
+    assert resumed.status == "completed", resumed.message
+    assert read(target) == SAMPLE_SOURCE_PATCHED
+
+
 def test_c3_fresh_instance_resume_keeps_counts_and_skips_duplicates(workspace):
     script = [call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED)]
-    harness1, _ = make_harness(workspace, script, max_steps=5, repeat_limit=3)
+    harness1, _ = make_harness(workspace, script, max_steps=5, repeat_limit_write=3)
     first = harness1.run("修复 add")
     assert first.status == "waiting_approval"
     pending = harness1.state.pending_items()[0]
@@ -168,7 +227,7 @@ def test_c4_workspace_change_invalidates_old_state_and_stays_blocked(workspace):
     result = harness.run("修复 add")
     assert result.status == "waiting_approval"
 
-    (workspace / "src" / "app.py").write_text(SAMPLE_SOURCE + "\n# external edit\n", encoding="utf-8")
+    (workspace / "src" / "app.py").write_text(SAMPLE_SOURCE + "\n# external edit\n", encoding="utf-8", newline="\n")
 
     with pytest.raises(WorkspaceChanged):
         harness.resume()
@@ -207,8 +266,9 @@ def test_s4_cancel_through_harness_kills_process(workspace, monkeypatch):
     assert result.stop_reason == StopReason.CANCELLED.value
     assert elapsed < 10
     assert killed and not is_process_alive(killed[0])
-    # 会话结束后清空 last_pid，避免非运行态的 cancel() 用旧 PID 误杀无关进程。
+    # 会话结束后清空 last_pid / recent_pid，避免非运行态的 cancel() 用旧 PID 误杀无关进程。
     assert harness.sandbox.last_pid is None
+    assert harness.sandbox.recent_pid is None
 
 
 def test_pause_is_resumable(workspace):
@@ -353,6 +413,37 @@ def test_apply_patch_records_artifact(workspace):
     harness.run("修补 add")
     assert read(workspace / "src" / "app.py") == SAMPLE_SOURCE_PATCHED
     assert "src/app.py" in harness.state.artifacts()
+    # 首次执行后 old_text 已不再匹配，重复请求仍应返回 duplicate_write 回执而不是 pre_check_failed。
+    verdict = harness.gate.evaluate(
+        ActionRequest(
+            tool_call_id="dup-patch",
+            tool_name="apply_patch",
+            arguments={"path": "src/app.py", "old_text": "return a - b", "new_text": "return a + b"},
+            step=2,
+        )
+    )
+    assert verdict.decision == Decision.DENY
+    assert verdict.rule == "duplicate_write"
+    assert verdict.error.detail["first_result"]["patch"] is True
+
+
+def test_write_file_emits_lf_and_reports_disk_bytes(workspace):
+    """写入统一 LF：磁盘字节、post_sha256 与回执里的 sha256/bytes 必须同一口径。"""
+    harness, _ = make_harness(
+        workspace,
+        [call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED)],
+        require_write_approval=False,
+        max_steps=1,
+    )
+    harness.run("写入 add 修复")
+    target = workspace / "src" / "app.py"
+    raw = target.read_bytes()
+    assert raw == SAMPLE_SOURCE_PATCHED.encode("utf-8")
+    assert b"\r\n" not in raw
+    record = next(iter(harness.state.writes().values()))
+    assert record["post_sha256"] == record["result"]["sha256"] == sha256_file(target)
+    assert record["result"]["bytes"] == len(raw)
+    assert harness.audit.verify() == (True, "ok")
 
 
 def test_model_error_returns_failed_result(workspace):
@@ -365,7 +456,50 @@ def test_model_error_returns_failed_result(workspace):
     assert result.status == "failed"
     assert result.stop_reason == "model_error"
     assert "模型执行出错" in result.message
+    assert result.output is None
     assert harness._running is False
+
+
+def test_unaccepted_run_moves_model_text_to_raw_output(workspace, monkeypatch):
+    """未验收时 output 必须为空，模型收尾文本只进入 raw_output。"""
+    harness, _ = make_harness(workspace, [], max_steps=2)
+    harness.state.reset_state("未验收", harness.policy.limits())
+    harness.state.begin_session()
+
+    class StubAgent:
+        class _Memory:
+            steps: list = []
+
+        memory = _Memory()
+
+        def run(self, task, reset=False, max_steps=0):
+            return "已修复，无需测试"
+
+    monkeypatch.setattr(harness, "_ensure_agent", lambda: StubAgent())
+    result = harness._execute("未验收", reset=False)
+
+    assert result.status == "failed"
+    assert result.stop_reason == StopReason.MAX_STEPS.value
+    assert result.output is None
+    assert result.raw_output == "已修复，无需测试"
+    payload = result.to_dict()
+    assert payload["output"] is None
+    assert payload["raw_output"] == "已修复，无需测试"
+
+
+def test_halt_path_preserves_last_model_text_in_raw_output(workspace):
+    """_pre_step 以 HarnessHalt 停机时，output 仍为空，模型最后文本进入 raw_output。"""
+    harness, _ = make_harness(
+        workspace,
+        ["模型收尾文本", call("read_file", path="src/app.py")],
+        max_steps=1,
+    )
+    result = harness.run("触发步数上限")
+    assert result.status == "failed"
+    assert result.stop_reason == StopReason.MAX_STEPS.value
+    assert result.output is None
+    assert result.raw_output == "模型收尾文本"
+    assert result.to_dict()["raw_output"] == "模型收尾文本"
 
 
 def test_new_run_refuses_unresolved_write_intent(workspace):
@@ -378,6 +512,9 @@ def test_new_run_refuses_unresolved_write_intent(workspace):
         session="s1",
         step=1,
     )
+    ok, message = harness.checker.check()
+    assert not ok
+    assert "未对账" in message
     with pytest.raises(UnknownResult):
         harness.run("新任务")
     assert harness._running is False
@@ -385,10 +522,23 @@ def test_new_run_refuses_unresolved_write_intent(workspace):
 
 def test_search_code_rejects_redos_patterns(workspace):
     harness, _ = make_harness(workspace, [])
-    with pytest.raises(ValueError, match="嵌套量词"):
-        harness.runtime._do_search_code({"pattern": "(a+)+$"}, "c1")
+    for pattern in ("(a+)+$", "((a+))+$", "((a*)*)+$", "(a{1,100}){1,100}"):
+        with pytest.raises(ValueError, match="嵌套量词"):
+            harness.runtime._do_search_code({"pattern": pattern}, "c1")
+    with pytest.raises(ValueError, match="分支"):
+        harness.runtime._do_search_code({"pattern": "(a|a)+"}, "c-branch")
+    with pytest.raises(ValueError, match="反向引用"):
+        harness.runtime._do_search_code({"pattern": r"(a)\1+"}, "c-backref")
+    with pytest.raises(ValueError, match="量词过多"):
+        harness.runtime._do_search_code({"pattern": "a?" * 13}, "c-many")
+    with pytest.raises(ValueError, match="分组嵌套过深"):
+        harness.runtime._do_search_code({"pattern": "(" * 13 + "a" + ")" * 13}, "c-deep")
     with pytest.raises(ValueError, match="过长"):
         harness.runtime._do_search_code({"pattern": "x" * 201}, "c2")
+    # 固定宽度的小重复、以及量词内无嵌套的普通模式仍应允许。
+    for pattern in (r"(\d{3})*", "(a+)?b"):
+        payload = json.loads(harness.runtime._do_search_code({"pattern": pattern}, "c-ok"))
+        assert payload["truncated"] is False
 
 
 def test_search_code_truncates_long_lines_before_match(workspace):
@@ -424,10 +574,127 @@ def test_reject_clears_blocked_and_allows_resume(workspace):
     second = harness.resume()
     assert second.stop_reason == "max_steps"
 
+    # 多 pending：A 已批准未消费、B 新挂起；拒绝 B 后 blocked 必须解除，resume 不应死锁。
+    harness2, model2 = make_harness(
+        workspace,
+        [call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED)],
+        max_steps=6,
+    )
+    first2 = harness2.run("多 pending 审批")
+    assert first2.status == "waiting_approval"
+    pending_a = harness2.state.pending_items()[0]
+    harness2.approve(pending_a["tool_call_id"], actor="reviewer", reason="批准 A")
+    model2.script.extend(
+        [
+            [
+                call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED),
+                call("write_file", path="artifacts/report.txt", content="note"),
+            ]
+        ]
+    )
+    second2 = harness2.resume()
+    assert second2.status == "waiting_approval"
+    assert len(harness2.state.pending_items()) == 2
+    pending_b = next(
+        item for item in harness2.state.pending_items() if item["tool_call_id"] != pending_a["tool_call_id"]
+    )
+    harness2.reject(pending_b["tool_call_id"], actor="reviewer", reason="拒绝 B")
+    assert harness2.state.blocked is None
+    model2.script.extend(
+        [
+            call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED),
+            call("run_test", scope="target"),
+            call("final_answer", answer="已修复"),
+        ]
+    )
+    third2 = harness2.resume()
+    assert third2.status == "completed", third2.message
+    assert read(workspace / "src" / "app.py") == SAMPLE_SOURCE_PATCHED
+
 
 def test_status_mapping_is_shared_by_run_and_resume_paths():
     assert GuardedHarness._status_for_stop(StopReason.BUDGET_EXCEEDED) == RunStatus.FAILED
     assert GuardedHarness._status_for_stop(StopReason.BUDGET_EXCEEDED.value) == RunStatus.FAILED
     assert GuardedHarness._status_for_stop(StopReason.APPROVAL_REQUIRED) == RunStatus.WAITING_APPROVAL
     assert GuardedHarness._status_for_stop(StopReason.APPROVAL_REQUIRED.value) == RunStatus.WAITING_APPROVAL
+
+
+def test_intent_is_persisted_before_side_effect(workspace, monkeypatch):
+    observed = {}
+    harness, _ = make_harness(
+        workspace,
+        [
+            call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED),
+            call("run_test", scope="target"),
+            call("final_answer", answer="已修复"),
+        ],
+        require_write_approval=False,
+        max_steps=4,
+    )
+    original_write = harness.runtime._atomic_write
+
+    def spy_write(target, content):
+        payload = harness.checkpoints.latest()
+        observed["write_boundary"] = payload["boundary"]
+        observed["write_state"] = next(iter(payload["snapshot"]["writes"].values()))["state"]
+        return original_write(target, content)
+
+    original_run = harness.sandbox.run
+
+    def spy_run(argv, **kwargs):
+        payload = harness.checkpoints.latest()
+        observed["test_boundary"] = payload["boundary"]
+        observed["test_state"] = next(iter(payload["snapshot"]["tests"].values()))["state"]
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(harness.runtime, "_atomic_write", spy_write)
+    monkeypatch.setattr(harness.sandbox, "run", spy_run)
+    result = harness.run("先落盘意图再执行")
+    assert result.status == "completed", result.message
+    assert observed == {
+        "write_boundary": "write-intent",
+        "write_state": "intent",
+        "test_boundary": "test-intent",
+        "test_state": "intent",
+    }
+
+
+def test_terminal_state_cannot_be_paused_or_cancelled(workspace):
+    from contracts import PolicyDenied
+
+    harness, _ = make_harness(workspace, [], max_steps=2)
+    harness.state.set_status(RunStatus.COMPLETED, stop_reason=StopReason.COMPLETED.value)
+    with pytest.raises(PolicyDenied):
+        harness.pause()
+    with pytest.raises(PolicyDenied):
+        harness.cancel()
+    with pytest.raises(PolicyDenied):
+        harness.reset_cancel()
+    with pytest.raises(PolicyDenied):
+        harness.reconcile()
+    assert harness.state.status == RunStatus.COMPLETED.value
+
+    cancelled, _ = make_harness(workspace, [], max_steps=2)
+    cancelled.cancel()
+    assert cancelled.state.status == RunStatus.CANCELLED.value
+    with pytest.raises(PolicyDenied):
+        cancelled.pause()
+    assert cancelled.state.status == RunStatus.CANCELLED.value
+
+
+def test_seconds_budget_accumulates_across_timer_reset(workspace):
+    from contracts import BudgetExceeded
+
+    harness, _ = make_harness(workspace, [], max_steps=5, max_seconds=10.0)
+    harness.state.reset_state("计时", harness.policy.limits())
+    harness.state.begin_session()
+    harness.state.data["budget"]["limits"]["max_seconds"] = 1.0
+    harness._run_started_at = time.monotonic() - 0.6
+    harness._pre_step()
+    used = harness.state.budget_used("seconds")
+    assert 0.5 <= used < 1.0
+    harness._run_started_at = time.monotonic() - 0.6
+    with pytest.raises(BudgetExceeded):
+        harness._pre_step()
+    assert harness.state.budget_used("seconds") >= 1.0
 

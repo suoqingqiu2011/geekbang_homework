@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import sys
 from pathlib import Path
 
@@ -12,31 +11,15 @@ PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "src"))
 sys.path.insert(0, str(ROOT / "smolagents" / "src"))
 sys.path.insert(0, str(PROJECT / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _shared import audit_timeline_lines, build_workspace, clean_old_run, plan_lines  # noqa: E402
 from conftest import SAMPLE_SOURCE, SAMPLE_SOURCE_PATCHED, SAMPLE_TEST, ScriptedModel, call  # noqa: E402
 from harness import GuardedHarness, HarnessPolicy  # noqa: E402
 
 DEMO_DIR = ROOT / "artifacts" / "harness-demo"
 WORKSPACE = DEMO_DIR / "workspace"
-RUN_ARTIFACTS = ("audit.jsonl", "audit.jsonl.head", "state.json", "checkpoints", "logs", "run-summary.md")
-
-
-def build_workspace() -> None:
-    (WORKSPACE / "src").mkdir(parents=True, exist_ok=True)
-    (WORKSPACE / "tests").mkdir(parents=True, exist_ok=True)
-    (WORKSPACE / "artifacts").mkdir(parents=True, exist_ok=True)
-    (WORKSPACE / "src" / "__init__.py").write_text("", encoding="utf-8")
-    (WORKSPACE / "src" / "app.py").write_text(SAMPLE_SOURCE, encoding="utf-8")
-    (WORKSPACE / "tests" / "test_target.py").write_text(SAMPLE_TEST, encoding="utf-8")
-
-
-def clean_old_run() -> None:
-    for name in RUN_ARTIFACTS:
-        target = DEMO_DIR / name
-        if target.is_dir():
-            shutil.rmtree(target)
-        elif target.exists():
-            target.unlink()
+RUN_ARTIFACTS = ("audit.jsonl", "audit.jsonl.head", "state.json", "checkpoints", "logs", "run-summary.md", "workspace")
 
 
 def render_summary(harness: GuardedHarness, first, second) -> str:
@@ -58,7 +41,7 @@ def render_summary(harness: GuardedHarness, first, second) -> str:
         "",
         "## 计划",
         "",
-        *[f"{index}. {item}" for index, item in enumerate(state.get("plan", {}).get("items", []), start=1)],
+        *plan_lines(state),
         "",
         "## Checkpoints（按 run 隔离）",
         "",
@@ -66,12 +49,7 @@ def render_summary(harness: GuardedHarness, first, second) -> str:
         "",
         "## 审计事件时间线",
         "",
-        "| seq | event | decision | rule | tool_call_id |",
-        "|---|---|---|---|---|",
-        *[
-            f"| {item['seq']} | {item['event']} | {item.get('decision')} | {item.get('rule')} | {item.get('tool_call_id')} |"
-            for item in audit
-        ],
+        *audit_timeline_lines(audit),
         "",
     ]
     return "\n".join(lines)
@@ -79,8 +57,8 @@ def render_summary(harness: GuardedHarness, first, second) -> str:
 
 def main() -> int:
     DEMO_DIR.mkdir(parents=True, exist_ok=True)
-    clean_old_run()
-    build_workspace()
+    clean_old_run(DEMO_DIR, RUN_ARTIFACTS)
+    build_workspace(WORKSPACE, SAMPLE_SOURCE, SAMPLE_TEST)
 
     policy = HarnessPolicy(
         required_scopes=("target",),
@@ -118,7 +96,7 @@ def main() -> int:
     if second.status != "completed":
         raise SystemExit(f"演示恢复未完成：{second.status} {second.message}")
 
-    (DEMO_DIR / "run-summary.md").write_text(render_summary(harness, first, second), encoding="utf-8")
+    (DEMO_DIR / "run-summary.md").write_text(render_summary(harness, first, second), encoding="utf-8", newline="\n")
     print(f"run_id={harness.run_id} status={second.status} step={second.step}")
     return 0
 

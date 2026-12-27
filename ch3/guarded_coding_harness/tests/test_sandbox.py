@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from conftest import make_harness
+from conftest import call, make_harness
 from contracts import ActionRequest, Decision
 from sandbox import (
     CommandResult,
@@ -41,6 +41,18 @@ def test_s1_dotdot_escape_and_sensitive_targets_are_rejected(workspace):
         sandbox.resolve("artifacts/cert.pem", mode="read")
 
 
+def spy_read_handler(monkeypatch, harness):
+    calls = []
+    original = harness.runtime._do_read_file
+
+    def wrapper(arguments, tool_call_id):
+        calls.append(dict(arguments))
+        return original(arguments, tool_call_id)
+
+    monkeypatch.setattr(harness.runtime, "_do_read_file", wrapper)
+    return calls
+
+
 def test_s2_writable_zones_and_prefix_impostors(workspace):
     sandbox = Sandbox(workspace, writable=("artifacts", "src"))
     with pytest.raises(SandboxViolation):
@@ -51,7 +63,7 @@ def test_s2_writable_zones_and_prefix_impostors(workspace):
     assert target == (workspace / "src" / "app.py").resolve()
 
 
-def test_s2_symlink_escape_is_rejected_when_supported(workspace, tmp_path):
+def test_s2_symlink_escape_is_rejected_when_supported(workspace, tmp_path, monkeypatch):
     outside_dir = tmp_path / "outside"
     outside_dir.mkdir()
     (outside_dir / "secret.txt").write_text("top secret", encoding="utf-8")
@@ -68,6 +80,48 @@ def test_s2_symlink_escape_is_rejected_when_supported(workspace, tmp_path):
     sandbox = Sandbox(workspace, writable=("artifacts", "src"))
     with pytest.raises(SandboxViolation):
         sandbox.resolve("artifacts/linked/secret.txt", mode="read")
+
+    harness, _ = make_harness(
+        workspace,
+        [call("read_file", path="artifacts/linked/secret.txt")],
+        max_steps=2,
+    )
+    calls = spy_read_handler(monkeypatch, harness)
+    result = harness.run("读取链接逃逸文件")
+    assert calls == []
+    assert result.status != "completed"
+    assert result.output is None
+    records = harness.audit.records()
+    decisions = [item for item in records if item["event"] == "gate.decision"]
+    assert decisions and decisions[0]["decision"] == Decision.DENY.value
+    assert decisions[0]["rule"] == "sandbox"
+    assert decisions[0]["detail"]["error"]["code"] == "sandbox_violation"
+    errors = [item for item in records if item["event"] == "step.error"]
+    assert errors and errors[0]["rule"] == "sandbox"
+
+
+def test_s2_gate_denies_sensitive_target_with_audit(workspace, monkeypatch):
+    harness, _ = make_harness(
+        workspace,
+        [call("read_file", path=".ssh/id_rsa")],
+        max_steps=2,
+    )
+    calls = spy_read_handler(monkeypatch, harness)
+    result = harness.run("读取敏感目标")
+    assert calls == []
+    assert result.status != "completed"
+    assert result.output is None
+    records = harness.audit.records()
+    decisions = [item for item in records if item["event"] == "gate.decision"]
+    assert decisions
+    assert decisions[0]["decision"] == Decision.DENY.value
+    assert decisions[0]["rule"] == "sandbox"
+    assert decisions[0]["actor"] == "harness"
+    assert decisions[0]["tool_call_id"] == "call-001"
+    assert decisions[0]["detail"]["error"]["code"] == "sandbox_violation"
+    errors = [item for item in records if item["event"] == "step.error"]
+    assert errors and errors[0]["rule"] == "sandbox"
+    assert errors[0]["tool_call_id"] == "call-001"
 
 
 def test_s3_commands_outside_whitelist_and_metachars_are_rejected(workspace):
@@ -174,3 +228,58 @@ def test_workspace_fingerprint_only_skips_root_artifacts(workspace):
     stable = workspace_fingerprint(workspace)
     (workspace / "artifacts" / "trace.log").write_text("noise", encoding="utf-8")
     assert workspace_fingerprint(workspace) == stable
+
+
+def test_search_code_prunes_skipped_dirs_and_caps_file_count(workspace, monkeypatch):
+    import json
+
+    import runtime as runtime_module
+
+    for skip in (".git", ".harness", "__pycache__", ".pytest_cache"):
+        skipped = workspace / skip
+        skipped.mkdir(parents=True, exist_ok=True)
+        (skipped / "hidden.txt").write_text("NEEDLE\n", encoding="utf-8")
+
+    harness, _ = make_harness(workspace, [])
+    hidden = json.loads(invoke_authorized(harness, "search_code", {"pattern": "NEEDLE", "path": "."}))
+    assert hidden["matches"] == []
+    assert hidden["truncated"] is False
+    # 显式指向裁剪目录或其文件也不能绕过 skip 规则。
+    for path in (".git", ".git/hidden.txt", ".harness", ".harness/hidden.txt"):
+        payload = json.loads(invoke_authorized(harness, "search_code", {"pattern": "NEEDLE", "path": path}))
+        assert payload["matches"] == []
+        assert payload["truncated"] is False
+    for path in (".git", ".harness"):
+        listing = json.loads(invoke_authorized(harness, "list_files", {"path": path}))
+        assert listing["entries"] == []
+
+    many = workspace / "src" / "many.txt"
+    many.write_text("NEEDLE\n" * 60, encoding="utf-8")
+    capped_file = json.loads(
+        invoke_authorized(harness, "search_code", {"pattern": "NEEDLE", "path": "src/many.txt"})
+    )
+    assert capped_file["truncated"] is True
+    assert len(capped_file["matches"]) == 50
+
+    capped_dir = workspace / "src" / "caps"
+    capped_dir.mkdir(parents=True, exist_ok=True)
+    for index in range(1, 4):
+        (capped_dir / f"{index}.txt").write_text("NEEDLE\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_module, "MAX_SEARCH_FILES", 2)
+    capped = json.loads(invoke_authorized(harness, "search_code", {"pattern": "NEEDLE", "path": "src/caps"}))
+    assert capped["truncated"] is True
+    assert [item["path"] for item in capped["matches"]] == ["src/caps/1.txt", "src/caps/2.txt"]
+
+
+def test_search_code_deadline_covers_traversal(workspace, monkeypatch):
+    import json
+
+    import runtime as runtime_module
+
+    (workspace / "src" / "slow.txt").write_text("NEEDLE\n", encoding="utf-8")
+    harness, _ = make_harness(workspace, [])
+    monkeypatch.setattr(runtime_module, "SEARCH_DEADLINE_SECONDS", -1.0)
+    payload = json.loads(invoke_authorized(harness, "search_code", {"pattern": "NEEDLE", "path": "src"}))
+    assert payload["truncated"] is True
+    assert payload["reason"] == "deadline"
+    assert payload["matches"] == []

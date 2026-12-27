@@ -15,13 +15,18 @@ test = ["pytest>=8"]
 [tool.setuptools]
 package-dir = {"" = "src"}
 py-modules = [
+    "agent",
     "audit",
     "checkpoint",
+    "completion",
     "contracts",
     "gate",
     "harness",
+    "policy",
+    "runtime",
     "sandbox",
     "state_store",
+    "tools",
 ]
 
 [tool.pytest.ini_options]

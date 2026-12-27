@@ -13,11 +13,8 @@
 
 from __future__ import annotations
 
-import difflib
-import hashlib
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -26,43 +23,31 @@ PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "src"))
 sys.path.insert(0, str(ROOT / "smolagents" / "src"))
 sys.path.insert(0, str(PROJECT / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from smolagents.models import REMOVE_PARAMETER, OpenAIModel  # noqa: E402
 
+from _shared import (  # noqa: E402
+    audit_timeline_lines,
+    build_workspace,
+    clean_old_run,
+    diff_lines,
+    digest,
+    drive,
+    evidence_lines,
+    last_log,
+    load_env_file,
+    plan_lines,
+    test_log_lines,
+)
 from conftest import SAMPLE_SOURCE, SAMPLE_TEST  # noqa: E402
 from harness import GuardedHarness, HarnessPolicy  # noqa: E402
 
 DEMO_DIR = ROOT / "artifacts" / "real-model-demo"
 WORKSPACE = DEMO_DIR / "workspace"
-RUN_ARTIFACTS = ("audit.jsonl", "audit.jsonl.head", "state.json", "checkpoints", "logs", "run-summary.md")
+RUN_ARTIFACTS = ("audit.jsonl", "audit.jsonl.head", "state.json", "checkpoints", "logs", "run-summary.md", "workspace")
 
 ENV_CANDIDATES = (PROJECT / ".env", ROOT / ".env")
-
-
-def load_env_file(paths: tuple[Path, ...]) -> Path | None:
-    """加载第一个存在的 .env 文件；已存在的环境变量优先，不会被覆盖。
-
-    支持 `KEY=VALUE`、`export KEY=VALUE`、单/双引号包裹的值与 # 注释行。
-    """
-    for path in paths:
-        if not path.is_file():
-            continue
-        for raw in path.read_text(encoding="utf-8-sig").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("export "):
-                line = line[len("export ") :].lstrip()
-            if "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key, value = key.strip(), value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-                value = value[1:-1]
-            if key and key not in os.environ:
-                os.environ[key] = value
-        return path
-    return None
 
 
 TASK = (
@@ -76,70 +61,6 @@ TASK = (
 )
 
 
-def build_workspace() -> None:
-    (WORKSPACE / "src").mkdir(parents=True, exist_ok=True)
-    (WORKSPACE / "tests").mkdir(parents=True, exist_ok=True)
-    (WORKSPACE / "artifacts").mkdir(parents=True, exist_ok=True)
-    (WORKSPACE / "src" / "__init__.py").write_text("", encoding="utf-8")
-    (WORKSPACE / "src" / "app.py").write_text(SAMPLE_SOURCE, encoding="utf-8")
-    (WORKSPACE / "tests" / "test_target.py").write_text(SAMPLE_TEST, encoding="utf-8")
-
-
-def clean_old_run() -> None:
-    for name in RUN_ARTIFACTS:
-        target = DEMO_DIR / name
-        if target.is_dir():
-            shutil.rmtree(target)
-        elif target.exists():
-            target.unlink()
-
-
-def digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def drive(harness: GuardedHarness, task: str) -> dict:
-    """跑一步、审批、再跑，直到终态；返回阶段记录。"""
-    phases: list[dict] = []
-    try:
-        result = harness.run(task)
-    except Exception as exc:  # 生成失败也要留下阶段记录
-        return {"result": None, "error": f"{type(exc).__name__}: {exc}", "phases": phases}
-    for _ in range(20):
-        phases.append(
-            {
-                "status": result.status,
-                "stop_reason": result.stop_reason,
-                "step": result.step,
-                "pending": [item.get("tool_call_id") for item in harness.state.pending_items()],
-            }
-        )
-        try:
-            if result.status == "waiting_approval":
-                for item in harness.state.pending_items():
-                    harness.approve(item["tool_call_id"], actor="human", reason="真实模型 demo 自动审批")
-                result = harness.resume()
-            elif result.status == "paused":
-                result = harness.resume()
-            elif result.status == "waiting_reconcile":
-                harness.reconcile()
-                result = harness.resume()
-            else:
-                break
-        except Exception as exc:
-            phases.append({"status": "exception", "error": f"{type(exc).__name__}: {exc}"})
-            return {"result": result, "error": f"{type(exc).__name__}: {exc}", "phases": phases}
-    return {"result": result, "phases": phases}
-
-
-def last_log() -> tuple[str, list[str]]:
-    logs = sorted((DEMO_DIR / "logs").glob("*.log"), key=lambda p: p.stat().st_mtime)
-    if not logs:
-        return "", []
-    text = logs[-1].read_text(encoding="utf-8", errors="replace")
-    return logs[-1].name, text.splitlines()[-30:]
-
-
 def render_summary(harness: GuardedHarness, info: dict, final_text: str, initial_text: str) -> str:
     state = json.loads((DEMO_DIR / "state.json").read_text(encoding="utf-8"))
     result = info.get("result")
@@ -150,16 +71,8 @@ def render_summary(harness: GuardedHarness, info: dict, final_text: str, initial
     audit = harness.audit.by_run(harness.run_id)
     evidence = state.get("evidence") or []
     budget = state.get("budget") or {}
-    log_name, log_tail = last_log()
-    diff = list(
-        difflib.unified_diff(
-            initial_text.splitlines(),
-            final_text.splitlines(),
-            fromfile="a/src/app.py",
-            tofile="b/src/app.py",
-            lineterm="",
-        )
-    )
+    log_name, log_tail = last_log(DEMO_DIR)
+    diff = diff_lines(initial_text, final_text)
     lines = [
         "# 真实模型运行记录（T2）",
         "",
@@ -173,7 +86,7 @@ def render_summary(harness: GuardedHarness, info: dict, final_text: str, initial
         "",
         "## 计划",
         "",
-        *[f"{i}. {item}" for i, item in enumerate(state.get("plan", {}).get("items", []), start=1)],
+        *plan_lines(state),
         "",
         "## 阶段",
         "",
@@ -181,12 +94,7 @@ def render_summary(harness: GuardedHarness, info: dict, final_text: str, initial
         "",
         "## 证据",
         "",
-        *[
-            f"- kind={item.get('kind')}, scope={item.get('scope')}, "
-            f"returncode={item.get('payload', {}).get('returncode')}, "
-            f"fingerprint={item.get('fingerprint')}, payload={json.dumps(item.get('payload'), ensure_ascii=False)}"
-            for item in evidence
-        ],
+        *evidence_lines(evidence),
         "",
         "## Diff",
         "",
@@ -196,19 +104,11 @@ def render_summary(harness: GuardedHarness, info: dict, final_text: str, initial
         "",
         "## 测试记录",
         "",
-        f"- 日志文件: `{log_name}`",
-        "```text",
-        *log_tail,
-        "```",
+        *test_log_lines(log_name, log_tail),
         "",
         "## 审计时间线",
         "",
-        "| seq | event | decision | rule | tool_call_id |",
-        "|---|---|---|---|---|",
-        *[
-            f"| {item['seq']} | {item['event']} | {item.get('decision')} | {item.get('rule')} | {item.get('tool_call_id')} |"
-            for item in audit
-        ],
+        *audit_timeline_lines(audit),
         "",
     ]
     return "\n".join(lines)
@@ -227,8 +127,8 @@ def main() -> int:
     api_base = os.environ.get("HARNESS_REAL_BASE", "https://api.deepseek.com/v1")
 
     DEMO_DIR.mkdir(parents=True, exist_ok=True)
-    clean_old_run()
-    build_workspace()
+    clean_old_run(DEMO_DIR, RUN_ARTIFACTS)
+    build_workspace(WORKSPACE, SAMPLE_SOURCE, SAMPLE_TEST)
     initial_text = (WORKSPACE / "src" / "app.py").read_text(encoding="utf-8")
 
     # DeepSeek 思考模式不接受 tool_choice，移除该参数（工具仍可正常调用）。
@@ -253,11 +153,11 @@ def main() -> int:
     )
     harness = GuardedHarness(WORKSPACE, model, policy=policy, harness_dir=str(DEMO_DIR))
 
-    info = drive(harness, TASK)
+    info = drive(harness, TASK, approve_reason="真实模型 demo 自动审批")
     result = info["result"]
     final_text = (WORKSPACE / "src" / "app.py").read_text(encoding="utf-8")
     summary = render_summary(harness, info, final_text, initial_text)
-    (DEMO_DIR / "run-summary.md").write_text(summary, encoding="utf-8")
+    (DEMO_DIR / "run-summary.md").write_text(summary, encoding="utf-8", newline="\n")
 
     status = result.status if result else "failed"
     print(f"run_id={harness.run_id} status={status} stop_reason={result.stop_reason if result else ''}")

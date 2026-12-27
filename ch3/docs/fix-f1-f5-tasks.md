@@ -1,4 +1,4 @@
-> **历史轮次提示**：本文档记录的是 F-1 ~ F-5 修复当轮的验证结果（`52 passed, 1 skipped`）。当前基线的测试结果以 `artifacts/pytest-q.txt` 为准（`78 passed`）；数字差异来自后续新增用例，不代表回归。
+> **历史轮次提示**：本文档记录的是 F-1 ~ F-5 修复当轮的验证结果（`52 passed, 1 skipped`）。当前基线的测试结果以 `artifacts/pytest-q.txt` 为准（`102 passed`）；数字差异来自后续新增用例，不代表回归。
 
 # F-1 ~ F-5 修复任务清单
 
@@ -16,6 +16,6 @@
 
 ## 执行结果
 
-- `python -m pytest`（`pyproject.toml` 已配置 `addopts = "-q"`）：`52 passed, 1 skipped in 12.01s`，输出归档于 `artifacts/pytest-q.txt`。
+- `python -m pytest`（当轮 `pyproject.toml` 配置 `addopts = "-q"`，当前已改为 `-v -ra`）：`52 passed, 1 skipped in 12.01s`，输出归档于 `artifacts/pytest-q.txt`。
 - demo run_id：`1794038375741000182982f39`，首次停在 `waiting_approval`，审批后 `resume()` 至 `completed`；`state.json` 含 `plan`（4 条，revision=1）；快照位于 `checkpoints/<run_id>/`。
 - 审计链：22 条事件，包含 `run.start` / `gate.decision` / `gate.batch` / `plan.update` / `approval.granted` / `resume.plan` / `write.intent` / `write.applied` / `test.intent` / `test.result` / `run.halt`，`audit.verify()` 通过。

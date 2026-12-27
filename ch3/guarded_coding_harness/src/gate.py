@@ -27,11 +27,17 @@ class _BatchAccounting:
     """批次内预占：同批请求在 commit 前看不到彼此的台账与预算消耗。"""
 
     counts: dict[str, int] = field(default_factory=dict)
+    pending: dict[str, int] = field(default_factory=dict)
     applied: set[str] = field(default_factory=set)
     reserved: dict[str, float] = field(default_factory=dict)
+    consecutive_signature: str | None = None
+    consecutive_count: int = 0
 
     def count(self, signature: str) -> int:
         return int(self.counts.get(signature, 0))
+
+    def pending_count(self, signature: str) -> int:
+        return int(self.pending.get(signature, 0))
 
 
 @dataclass
@@ -142,6 +148,12 @@ class Gate:
         return verdict
 
     def _evaluate(self, request: ActionRequest, *, batch: _BatchAccounting | None = None) -> GateVerdict:
+        # tool_calls 在 commit 时对每个请求都计一次（拒绝也计）；先预占再判定，
+        # 确保早退的未知工具/参数错误也会占用同批名额。
+        tool_calls_room = self._budget_has_room("tool_calls", batch)
+        if batch is not None:
+            batch.reserved["tool_calls"] = batch.reserved.get("tool_calls", 0.0) + 1.0
+
         spec = self.specs.get(request.tool_name)
         if spec is None:
             return self._deny(request, "unknown_tool", f"未知工具：{request.tool_name}", "unknown_tool")
@@ -156,26 +168,9 @@ class Gate:
         request.arguments = cleaned
         request.signature = call_signature(request.tool_name, cleaned)
 
-        # tool_calls 在 commit 时对每个请求都计一次（拒绝也计），先预占再判定。
-        tool_calls_room = self._budget_has_room("tool_calls", batch)
-        if batch is not None:
-            batch.reserved["tool_calls"] = batch.reserved.get("tool_calls", 0.0) + 1.0
-
-        if spec.pre_check is not None:
-            try:
-                spec.pre_check(request, self.sandbox)
-            except SandboxViolation as exc:
-                return self._deny(request, "sandbox_violation", str(exc), "sandbox")
-            except Exception as exc:
-                return self._deny(request, "pre_check_failed", f"{type(exc).__name__}: {exc}", "pre_check")
-
-        if spec.risk == RiskClass.WRITE:
-            target_path = request.context.get("target_path")
-            if target_path:
-                request.context["pre_sha256"] = sha256_file(target_path)
-            request.context["fingerprint_at_request"] = self.sandbox.fingerprint()
-
         # 重复写入：只把 applied=true 视为已执行，附首次结果回执。
+        # 必须先于 pre_check 判定：apply_patch 首次执行后 old_text 已不再匹配，
+        # 若先跑前置检查会返回 pre_check_failed 而拿不到 duplicate_write 回执。
         already_applied = self.state.ledger_applied(request.signature) or (
             batch is not None and request.signature in batch.applied
         )
@@ -195,30 +190,69 @@ class Gate:
                 ),
             )
 
+        if spec.pre_check is not None:
+            try:
+                spec.pre_check(request, self.sandbox)
+            except SandboxViolation as exc:
+                return self._deny(request, "sandbox_violation", str(exc), "sandbox")
+            except Exception as exc:
+                return self._deny(request, "pre_check_failed", f"{type(exc).__name__}: {exc}", "pre_check")
+
+        if spec.risk == RiskClass.WRITE:
+            target_path = request.context.get("target_path")
+            if target_path:
+                request.context["pre_sha256"] = sha256_file(target_path)
+            request.context["fingerprint_at_request"] = self.sandbox.fingerprint()
+
         repeat_count = self.state.ledger_attempts(request.signature)
         if batch is not None:
             repeat_count += batch.count(request.signature)
-        repeat_limit = self.policy.repeat_limit_for(spec.risk)
-        if repeat_count >= repeat_limit:
+        cumulative_limit = self.policy.cumulative_repeat_limit_for(spec.risk)
+        if repeat_count >= cumulative_limit:
             return GateVerdict(
                 request=request,
                 decision=Decision.DENY,
-                rule="repeat_limit",
+                rule="repeat_limit_cumulative",
                 error=StructuredError(
-                    code="repeat_limit",
+                    code="repeat_limit_cumulative",
                     message=(
                         f"相同动作已执行/被拒 {repeat_count} 次，"
-                        f"达到 {spec.risk.value} 类上限 {repeat_limit}（审批挂起不计入）；请更换参数或调整计划"
+                        f"达到 {spec.risk.value} 类累计上限 {cumulative_limit}（审批挂起不计入）；请更换参数或调整计划"
                     ),
                     tool=request.tool_name,
                     tool_call_id=request.tool_call_id,
-                    rule="repeat_limit",
+                    rule="repeat_limit_cumulative",
                     detail={
                         "signature": request.signature,
                         "risk": spec.risk.value,
-                        "limit": repeat_limit,
+                        "limit": cumulative_limit,
                         "attempts": repeat_count,
                         "pending_count": self.state.ledger_pending_count(request.signature),
+                    },
+                ),
+            )
+
+        consecutive_limit = int(getattr(self.policy, "repeat_limit_consecutive", 2))
+        prior_consecutive = self._consecutive_prior(request.signature, batch)
+        if prior_consecutive >= consecutive_limit:
+            return GateVerdict(
+                request=request,
+                decision=Decision.DENY,
+                rule="repeat_limit_consecutive",
+                error=StructuredError(
+                    code="repeat_limit_consecutive",
+                    message=(
+                        f"相同动作已连续出现 {prior_consecutive + 1} 次，"
+                        f"达到连续上限 {consecutive_limit}（审批挂起不计入）；请更换参数或调整计划"
+                    ),
+                    tool=request.tool_name,
+                    tool_call_id=request.tool_call_id,
+                    rule="repeat_limit_consecutive",
+                    detail={
+                        "signature": request.signature,
+                        "risk": spec.risk.value,
+                        "limit": consecutive_limit,
+                        "consecutive": prior_consecutive + 1,
                     },
                 ),
             )
@@ -242,6 +276,8 @@ class Gate:
                     detail={"approval": approval},
                 )
             pending_count = self.state.ledger_pending_count(request.signature)
+            if batch is not None:
+                pending_count += batch.pending_count(request.signature)
             pending_limit = int(getattr(self.policy, "pending_retry_limit", 3))
             if pending_count >= pending_limit:
                 return GateVerdict(
@@ -264,6 +300,8 @@ class Gate:
                         },
                     ),
                 )
+            if batch is not None:
+                batch.pending[request.signature] = batch.pending_count(request.signature) + 1
             return GateVerdict(
                 request=request,
                 decision=Decision.REQUIRE_APPROVAL,
@@ -286,6 +324,16 @@ class Gate:
         if batch is not None:
             used += batch.reserved.get(key, 0.0)
         return used < self.state.budget_limit(key)
+
+    def _consecutive_prior(self, signature: str, batch: _BatchAccounting | None) -> int:
+        """返回本次请求之前，同一签名已连续出现且计入的次数。"""
+        if not signature:
+            return 0
+        if batch is not None:
+            return batch.consecutive_count if batch.consecutive_signature == signature else 0
+        if self.state.consecutive_signature() == signature:
+            return self.state.consecutive_count()
+        return 0
 
     def _reserve_allow(self, request: ActionRequest, spec: ToolSpec, batch: _BatchAccounting | None) -> None:
         if batch is None:
@@ -314,14 +362,23 @@ class Gate:
     # -- 批次 ---------------------------------------------------------------
     def evaluate_batch(self, requests: list[ActionRequest], step: int) -> list[GateVerdict]:
         verdicts: list[GateVerdict] = []
-        batch = _BatchAccounting()
+        batch = _BatchAccounting(
+            consecutive_signature=self.state.consecutive_signature(),
+            consecutive_count=self.state.consecutive_count(),
+        )
         self._decisions.clear()
         for request in requests:
             request.step = int(step)
             verdict = self.evaluate(request, batch=batch)
             verdicts.append(verdict)
-            # 同批后续请求必须看得到本请求已占用的次数与已写入标记。
-            batch.counts[request.signature] = batch.count(request.signature) + 1
+            # 累计与连续计数只模拟终态尝试：审批挂起不计入，与 commit_batch 口径一致。
+            if request.signature and verdict.decision != Decision.REQUIRE_APPROVAL:
+                batch.counts[request.signature] = batch.count(request.signature) + 1
+                if batch.consecutive_signature == request.signature:
+                    batch.consecutive_count += 1
+                else:
+                    batch.consecutive_signature = request.signature
+                    batch.consecutive_count = 1
             self.audit.append(
                 "gate.decision",
                 self.state.run_id,
@@ -348,34 +405,22 @@ class Gate:
         *,
         charge_side_effects: bool = True,
     ) -> None:
-        for request, verdict in zip(requests, verdicts):
+        first_blocking = next(
+            (index for index, verdict in enumerate(verdicts) if verdict.decision != Decision.ALLOW),
+            None,
+        )
+        approval_halt = (
+            first_blocking is not None and verdicts[first_blocking].decision == Decision.REQUIRE_APPROVAL
+        )
+        for index, (request, verdict) in enumerate(zip(requests, verdicts)):
             # tool_calls 入口即计（拒绝也计）。
             self.state.charge("tool_calls", 1)
-            # 整批无法执行时，ALLOW 项既没落盘也没跑测，不能记台账、扣写预算或消耗审批。
             if verdict.decision == Decision.REQUIRE_APPROVAL:
-                self.state.ledger_record(request.signature, request.tool_call_id, attempt=False, pending=True)
-            elif verdict.decision == Decision.DENY:
-                self.state.ledger_record(request.signature, request.tool_call_id)
-            elif charge_side_effects:
-                self.state.ledger_record(request.signature, request.tool_call_id)
-            else:
-                self.state.ledger_record(request.signature, request.tool_call_id, attempt=False)
-            if verdict.decision == Decision.ALLOW:
-                if not charge_side_effects:
+                # 只有实际触发本批停机的那条审批请求才登记 pending/blocked；
+                # 被更早 DENY 中止的批次不留下未展示给审批人的挂起项。
+                if not approval_halt or index != first_blocking:
                     continue
-                if request.risk == RiskClass.WRITE:
-                    self.state.charge("writes", 1)
-                    approval = self.state.find_approval(
-                        request.signature,
-                        request.context.get("fingerprint_at_request") or self.sandbox.fingerprint(),
-                        request.step,
-                    )
-                    if approval is not None:
-                        self.state.consume_approval(approval["tool_call_id"])
-                    self.state.pop_pending_by_signature(request.signature)
-                if request.tool_name == "run_test":
-                    self.state.charge("test_runs", 1)
-            elif verdict.decision == Decision.REQUIRE_APPROVAL:
+                self.state.ledger_record(request.signature, request.tool_call_id, attempt=False, pending=True)
                 self.state.record_pending(
                     request.tool_call_id,
                     tool_name=request.tool_name,
@@ -406,6 +451,32 @@ class Gate:
                         "step": request.step,
                     },
                 )
+                continue
+            # 整批无法执行时，ALLOW 项既没落盘也没跑测，不能记台账、扣写预算或消耗审批。
+            # 未知工具/参数错误在签名生成前就被拒绝，不能往台账写入空签名条目。
+            if request.signature:
+                if verdict.decision == Decision.DENY or charge_side_effects:
+                    self.state.ledger_record(request.signature, request.tool_call_id)
+                else:
+                    self.state.ledger_record(request.signature, request.tool_call_id, attempt=False)
+            # 连续计数只记录终态尝试：审批挂起与整批中止时未执行的 ALLOW 都不计入。
+            if request.signature and (verdict.decision == Decision.DENY or charge_side_effects):
+                self.state.record_consecutive(request.signature)
+            if verdict.decision == Decision.ALLOW:
+                if not charge_side_effects:
+                    continue
+                if request.risk == RiskClass.WRITE:
+                    self.state.charge("writes", 1)
+                    approval = self.state.find_approval(
+                        request.signature,
+                        request.context.get("fingerprint_at_request") or self.sandbox.fingerprint(),
+                        request.step,
+                    )
+                    if approval is not None:
+                        self.state.consume_approval(approval["tool_call_id"])
+                    self.state.pop_pending_by_signature(request.signature)
+                if request.tool_name == "run_test":
+                    self.state.charge("test_runs", 1)
         self.audit.append(
             "gate.batch",
             self.state.run_id,

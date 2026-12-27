@@ -169,7 +169,7 @@
 flowchart TD
     M["模型（smolagents Model）"] --> A["GuardedToolCallingAgent<br/>覆写 process_tool_calls（唯一拦截缝）"]
     A --> G["Gate<br/>参数 / 风险 / 重复 / 预算 / 审批"]
-    G -->|ALLOW| T["ToolRuntime + 9 个工具"]
+    G -->|ALLOW| T["ToolRuntime + 10 个工具"]
     G -->|DENY| E["结构化错误 → 回灌模型"]
     G -->|REQUIRE_APPROVAL| H["HarnessHalt<br/>停机 + 保存现场"]
     T --> S["Sandbox<br/>路径 / 命令 / 超时 / 取消 / 输出 / 环境变量"]
@@ -220,8 +220,8 @@ GuardedToolCallingAgent.process_tool_calls(chat_message, memory_step)
 |---|---|
 | 枚举 | `Decision`、`RiskClass`、`RunStatus`、`StopReason`、`WriteState`、`ReconcileVerdict`、`Subject` |
 | 异常 | `HarnessError`、`HarnessHalt` 及其子类 `ApprovalRequired`、`BudgetExceeded`、`WorkspaceChanged`、`UnknownResult`、`PolicyDenied`、`HarnessCancelled` |
-| 数据对象 | `StructuredError`、`GateVerdict`、`ActionRequest`、`Approval`、`Evidence`、`Artifact`、`WriteRecord`、`TestRunRecord`、`BudgetLimits` |
-| 纯函数 | `ulid`、`now_iso`、`canonical_json`、`sha256_text`、`sha256_file`、`normalize_arguments`、`call_signature`、`_coerce` |
+| 数据对象 | `StructuredError`、`GateVerdict`、`ActionRequest`、`Approval`、`Evidence`、`WriteRecord`、`TestRunRecord`、`BudgetLimits` |
+| 纯函数 | `ulid`、`now_iso`、`canonical_json`、`sha256_text`、`sha256_file`、`normalize_arguments`、`call_signature` |
 
 不变量：
 
@@ -250,9 +250,9 @@ GuardedToolCallingAgent.process_tool_calls(chat_message, memory_step)
 
 1. 未知工具 → DENY
 2. 参数必填/类型/枚举 → DENY
-3. 工具专属前置检查（路径、命令）→ DENY
-4. 重复写入（`ledger.applied` 为真）→ DENY，附首次结果
-5. 相同动作达 `repeat_limit` → DENY
+3. 重复写入（`ledger.applied` 为真，先于前置检查）→ DENY，附首次结果
+4. 工具专属前置检查（路径、命令）→ DENY
+5. 相同动作达到累计上限（`repeat_limit_write` / `repeat_limit_read` / `repeat_limit_control`，规则 `repeat_limit_cumulative`）或连续上限（`repeat_limit_consecutive`）→ DENY
 6. `tool_calls` 预算 → DENY
 7. `writes` / `test_runs` 预算 → DENY
 8. 写入审批（按签名 + 指纹 + TTL）→ ALLOW / REQUIRE_APPROVAL
@@ -265,14 +265,15 @@ GuardedToolCallingAgent.process_tool_calls(chat_message, memory_step)
 | `tool_calls` | `commit_batch` 入口即计，拒绝也计入 |
 | `writes` | 放行（ALLOW）时计 |
 | `test_runs` | 放行（ALLOW）时计 |
-| `steps` | 每个安全步骤后计 |
+| `steps` | 每个安全步骤入口（`_pre_step`）计 |
 
 ### 6.4 `state_store`（业务状态）
 
 | 区域 | 内容 |
 |---|---|
 | `budget` | `limits` 与 `used`（steps/tool_calls/writes/test_runs/seconds） |
-| `ledger` | 签名 → `count`、`tool_call_ids`、`applied`、`result` |
+| `ledger` | 签名 → `count`、`attempts`、`pending_count`、`tool_call_ids`、`applied`、`result` |
+| `consecutive` | 相邻同签名连续计数（`signature`、`count`） |
 | `pending` | `tool_call_id` → 工具、参数、签名、`pre_sha256`、`fingerprint_at_request` |
 | `approvals` | `tool_call_id` → 签名、actor、TTL、指纹、consumed/rejected |
 | `writes` | 签名 → 目标、`state`、`pre_sha256`、`post_sha256`、result、session |
@@ -293,7 +294,7 @@ GuardedToolCallingAgent.process_tool_calls(chat_message, memory_step)
 
 | 能力 | 规则 |
 |---|---|
-| 保存时机 | 每个安全步骤后、审批前、停机时、对账后、恢复被拒时 |
+| 保存时机 | 每个安全步骤后、写入/测试意图执行前（`write-intent` / `test-intent`）、审批前、停机时、对账后、恢复被拒时 |
 | 文件命名 | `step-{step:06d}-{boundary}.json` |
 | 原子写 | 临时文件 + `os.replace` |
 | 内容校验 | 顶层 `checksum = sha256(canonical_json(snapshot))` |
@@ -313,7 +314,7 @@ GuardedToolCallingAgent.process_tool_calls(chat_message, memory_step)
 |---|---|
 | `HarnessPolicy` | scopes、预算、重复上限、命令超时、审批 TTL、测试套件 |
 | `ToolRuntime` | 分发、写入意图与结果、测试意图与结果、证据、指纹 |
-| 9 个工具 | 见 7.6 |
+| 10 个工具 | 见 7.6 |
 | `CompletionChecker` | 必需 scope 的最新证据、通过性、指纹新鲜度 |
 | `GuardedHarness` | run/resume/pause/cancel/approve/reject/reconcile |
 
@@ -412,6 +413,7 @@ GuardedToolCallingAgent.process_tool_calls(chat_message, memory_step)
 | `apply_patch` | write | `path`、`old_text`、`new_text` | — | 是 | 路径可写校验；片段唯一匹配 |
 | `run_test` | control | `scope` | — | 否 | scope ∈ 配置套件；命令白名单 |
 | `record_evidence` | read | `scope`、`summary` | `kind`、`ok` | 否 | scope ∈ 三组 |
+| `update_plan` | control | `items` | — | 否 | 计划非空、≤12 条、每条非空字符串且 ≤200 字符 |
 | `final_answer` | control | `answer` | — | 否 | 完成契约 |
 
 工具返回值统一为字符串；结构化数据由 JSON 编码，避免内核类型转换问题。
@@ -433,7 +435,8 @@ GuardedToolCallingAgent.process_tool_calls(chat_message, memory_step)
   "fingerprint": "fp:v1:...",
   "budget": {"limits": {"max_steps": 12, "max_tool_calls": 40, "max_writes": 10, "max_test_runs": 8, "max_seconds": 180},
              "used": {"steps": 0, "tool_calls": 0, "writes": 0, "test_runs": 0, "seconds": 0.0}},
-  "ledger": {"sig:...": {"count": 1, "tool_call_ids": ["call-1"], "applied": false, "result": null}},
+  "ledger": {"sig:...": {"count": 2, "attempts": 1, "pending_count": 1, "tool_call_ids": ["call-1"], "applied": false, "result": null}},
+  "consecutive": {"signature": "sig:...|null", "count": 0},
   "pending": {"call-1": {"tool_name": "apply_patch", "signature": "sig:...", "pre_sha256": "hex|null",
                           "fingerprint_at_request": "fp:v1:...", "step": 1}},
   "approvals": {"call-1": {"signature": "sig:...", "fingerprint": "fp:v1:...", "actor": "human",
@@ -455,7 +458,7 @@ GuardedToolCallingAgent.process_tool_calls(chat_message, memory_step)
 |---|---|
 | `seq` | 从 1 连续递增 |
 | `ts` | UTC ISO-8601 |
-| `event` | `run.start` / `gate.decision` / `gate.batch` / `approval.requested` / `approval.granted` / `approval.refused` / `approval.rejected` / `write.intent` / `write.applied` / `write.reconciled` / `test.intent` / `test.result` / `step.error` / `run.halt` / `run.cancel_requested` / `resume.plan` |
+| `event` | `run.start` / `gate.decision` / `gate.batch` / `approval.requested` / `approval.granted` / `approval.refused` / `approval.rejected` / `write.intent` / `write.applied` / `write.reconciled` / `test.intent` / `test.result` / `test.abandoned` / `evidence.record` / `plan.update` / `final.answer` / `model.text_only` / `tool.invoke_denied` / `step.error` / `run.halt` / `run.cancel_requested` / `resume.plan` |
 | `run_id` | 任务标识 |
 | `tool_call_id` | 原调用 ID，可空 |
 | `actor` | `model` / `human` / `harness` |
@@ -470,7 +473,7 @@ Checkpoint 文件结构：
 {
   "version": 1,
   "saved_at": "ISO-8601",
-  "boundary": "after_step|run_end|halt-<reason>|pause|reconcile|resume-refused",
+  "boundary": "after_step|run_end|write-intent|test-intent|halt-<reason>|pause|reconcile|resume-refused",
   "step": 3,
   "checksum": "sha256(canonical_json(snapshot))",
   "snapshot": { "...": "同 state.json 顶层结构" }
@@ -568,21 +571,23 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     R["resume()"] --> L["读取最新 Checkpoint"]
-    L --> P1{"上次有 blocked 标记？"}
-    P1 -->|是| REF["拒绝：保持阻断"]
+    L --> P1{"终态 completed/cancelled/failed？"}
+    P1 -->|是| REF["拒绝"]
     P1 -->|否| P2{"进程退出未确认？"}
-    P2 -->|是| REF
+    P2 -->|是| REF["拒绝：UNKNOWN_RESULT(process)"]
     P2 -->|否| P3{"存在未销记的测试意图？"}
     P3 -->|是| REF["拒绝：UNKNOWN_RESULT(test_run)"]
-    P3 -->|否| P4{"终态 completed/cancelled？"}
-    P4 -->|是| REF
-    P4 -->|否| P5{"工区指纹与存档一致？"}
-    P5 -->|否| REF["拒绝：WORKSPACE_CHANGED"]
-    P5 -->|是| P6{"存在 intent/uncertain 写入？"}
+    P3 -->|否| P4{"工区指纹与存档一致？"}
+    P4 -->|否| REF["拒绝：WORKSPACE_CHANGED"]
+    P4 -->|是| P5{"上次有 blocked 标记？"}
+    P5 -->|是| P5A{"blocked=approval_required 且有有效批准票？"}
+    P5A -->|否| REF["拒绝：保持阻断"]
+    P5A -->|是| P6
+    P5 -->|否| P6{"存在 intent/uncertain 写入？"}
     P6 -->|是| REC["返回 ACTION_RECONCILE<br/>人工三态对账"]
     P6 -->|否| P7{"预算耗尽？"}
     P7 -->|是| REF["拒绝：BUDGET_EXCEEDED"]
-    P7 -->|否| GO["restore step_offset/session<br/>run(reset=False)"]
+    P7 -->|否| GO["restore snapshot(step/session)<br/>继续执行"]
 ```
 
 ### 8.5 完成检查流
@@ -591,6 +596,7 @@ flowchart TD
 final_answer 到达
   → GuardedToolCallingAgent._validate_final_answer
   → CompletionChecker.check()
+      ├─ 存在未决写入/测试意图？→ 拒绝（需先 reconcile / abandon_tests）
       ├─ 对每个 required scope：
       │    ├─ 存在证据？
       │    ├─ 最新证据 is_passing？
@@ -630,14 +636,14 @@ final_answer 到达
 
 ### 9.3 恢复优先级（固定顺序）
 
-1. 上次 `blocked` 标记 → 拒绝
+1. 终态 `completed` / `cancelled` / `failed` → 拒绝（保持终态状态不变）
 2. `termination.unconfirmed` → 拒绝（`UNKNOWN_RESULT(subject=process)`）
 3. 未销记测试意图 → 拒绝（`UNKNOWN_RESULT(subject=test_run)`）
-4. 终态 `completed` / `cancelled` → 拒绝
-5. 工区指纹不一致 → 拒绝（`WORKSPACE_CHANGED`）
-6. 存在 `intent` / `uncertain` 写入 → 返回 `ACTION_RECONCILE`
+4. 工区指纹不一致 → 若可由未决写入解释（目标当前 sha != `pre_sha256`）则继续第 6 步；否则拒绝（`WORKSPACE_CHANGED`）
+5. 上次 `blocked` 标记 → 仅当 `stop_reason` 为 `approval_required` 且存在匹配签名的有效批准票时放行；若为 `workspace_changed` 且该变化可由未决写入解释则继续第 6 步；否则拒绝（保持阻断）
+6. 存在 `intent` / `uncertain` 写入 → 返回 `ACTION_RECONCILE`（对账结论 `EXECUTED` 且无未决项时刷新基线指纹，旧证据/旧审批仍因指纹变化失效）
 7. 预算耗尽 → 拒绝（`BUDGET_EXCEEDED`）
-8. 否则 → 恢复 `step_offset` 与 session，`run(reset=False)`
+8. 否则 → 恢复快照（`step` / `session`）并继续执行
 
 ### 9.4 恢复不变量
 
@@ -646,7 +652,7 @@ final_answer 到达
 | R-1 | 阻断标记一旦写入，二次 `resume()` 不得洗白 |
 | R-2 | 已完成写入不得重复执行，计数不清零 |
 | R-3 | 未销记的测试意图不得当作"没跑过" |
-| R-4 | 工区变化后旧证据与旧审批立即失效 |
+| R-4 | 工区变化后旧证据与旧审批立即失效；若变化由未决写入导致，先对账，`EXECUTED` 后刷新基线指纹 |
 | R-5 | 旧 session 有未决意图时，禁止 `begin_session()` 开启新 session |
 | R-6 | `NOT_EXECUTED` 对账后必须释放台账与仍有效审批，允许合法重试 |
 | R-7 | 人工对账结论与现场矛盾时降级 `UNCERTAIN`，不得写成成功 |
@@ -663,11 +669,14 @@ final_answer 到达
 | `max_tool_calls` | 40 | 入口即计，拒绝也计 |
 | `max_writes` | 10 | 放行写入 |
 | `max_test_runs` | 8 | 放行测试 |
-| `max_seconds` | 180 | 运行总时长（步骤边界检查） |
-| `repeat_limit` | 2 | 相同签名第 3 次拦截 |
+| `max_seconds` | 180 | 跨 resume 累计的运行总时长（步骤边界检查，使用 state 中 `budget.limits.max_seconds`） |
+| `repeat_limit_write` | 2 | 写类累计上限：相同签名第 3 次拦截 |
+| `repeat_limit_read` | 6 | 读类累计上限 |
+| `repeat_limit_control` | 8 | 控制类累计上限 |
+| `repeat_limit_consecutive` | 2 | 连续上限：相同签名连续第 3 次拦截 |
 | `approval_ttl_steps` | 3 | 审批过期步数 |
 
-`budget_ok` 使用 `used <= limit`；`budget_can_spend` 使用 `used < limit`。
+`budget_can_spend` 使用 `used < limit` 判定预算是否还能继续消耗。
 
 ### 10.2 性能目标（设计目标，需实测回填）
 
@@ -718,7 +727,8 @@ final_answer 到达
 ### 11.3 审批安全
 
 - 审批绑定 `signature + fingerprint_at_request + TTL`。
-- `approve()` 先刷新指纹再比较；不一致 → `WorkspaceChanged`，审计记 `approval.fingerprint_changed`。
+- 已批准且未消费/未拒绝的待审批项禁止重复 `approve()`（防止刷新 `granted_step` / TTL）；重复批准抛 `HarnessError` 并写 `approval.refused(rule=already_approved)`。
+- `approve()` 先刷新指纹再比较；不一致 → `WorkspaceChanged`，审计记 `approval.refused(rule=fingerprint_changed)`。
 - `force=True` 仅用于明确的人工确认，必须写审计。
 - 拒绝的审批写入 `approvals` 的 `rejected=true`，不得被后续 `find_approval` 命中。
 
@@ -801,22 +811,22 @@ final_answer 到达
 
 | q3 编号 | 测试用例 |
 |---|---|
-| G1 | `test_g1_invalid_arguments_never_reach_handler`、`test_g1_missing_argument_is_rejected` |
-| G2 | `test_g2_third_identical_call_is_blocked` |
-| G3 | `test_g3_unapproved_write_enters_waiting_and_keeps_file` |
-| G4 | `test_g4_approved_write_runs_once_then_duplicate_is_denied` |
-| S1 | `test_s1_path_escape_is_rejected`、`test_s1_prefix_impostor_directory_is_rejected` |
-| S2 | `test_s2_symlink_escape_is_rejected`、`test_s2_forbidden_directory_is_rejected` |
-| S3 | `test_s3_command_outside_allowlist_is_rejected` |
-| S4 | `test_s4_timeout_kills_the_process_group`、`test_s4_user_cancel_kills_the_running_test_process`、`test_s4_cancel_through_harness_is_reported` |
-| C1 | `test_c1_checkpoint_contains_run_step_budget_and_pending` |
-| C2 | `test_c2_write_done_but_result_unsaved_is_unknown`、`test_c2_test_intent_without_result_blocks_resume`、`test_c2_not_executed_releases_signature_for_retry` |
-| C3 | `test_c3_resume_keeps_counts_and_skips_finished_writes` |
-| C4 | `test_c4_changed_workspace_blocks_resume`、`test_c4_second_resume_does_not_launder_blocked_state` |
-| A1 | `test_a1_rejected_call_is_auditable` |
-| A2 | `test_a2_full_run_links_gate_sandbox_state_and_result`、`test_a2_hash_chain_detects_tampering` |
-| H1 | `test_h1_final_answer_without_evidence_is_rejected` |
-| H2 | `test_h2_evidence_goes_stale_after_source_change` |
+| G1 | `test_g1_missing_argument_never_calls_handler`、`test_g1_wrong_type_never_calls_handler` |
+| G2 | `test_g2_default_policy_blocks_third_identical_call`、`test_g2_third_identical_call_is_blocked_before_handler`、`test_consecutive_limit_resets_after_different_signature`、`test_batch_consecutive_limit_counts_same_read_in_one_batch` |
+| G3 | `test_g3_unapproved_write_keeps_file_and_waits` |
+| G4 | `test_g4_approved_write_executes_once_then_duplicate_denied`、`test_batch_denies_second_identical_write_before_execution` |
+| S1 | `test_s1_dotdot_escape_and_sensitive_targets_are_rejected`、`test_s1_path_escape_is_denied_before_handler` |
+| S2 | `test_s2_writable_zones_and_prefix_impostors`、`test_s2_symlink_escape_is_rejected_when_supported`、`test_s2_gate_denies_sensitive_target_with_audit`、`test_walk_based_read_tools_do_not_expose_sensitive_files`、`test_walk_based_read_tools_skip_link_escape` |
+| S3 | `test_s3_commands_outside_whitelist_and_metachars_are_rejected`、`test_s3_out_of_zone_cwd_is_rejected`、`test_gate_rejects_unconfigured_test_scope` |
+| S4 | `test_s4_timeout_kills_process_tree`、`test_s4_cancel_kills_process_group`、`test_s4_cancel_through_harness_kills_process` |
+| C1 | `test_c1_checkpoint_after_every_safe_step`、`test_c1_checkpoint_carries_plan_evidence_budget_and_pending` |
+| C2 | `test_c2_unknown_write_requires_reconcile_then_release`、`test_c2_real_crash_after_write_then_reconcile_and_resume`、`test_plan_resume_open_write_requires_reconcile`、`test_plan_resume_write_caused_workspace_change_requires_reconcile` |
+| C3 | `test_c3_fresh_instance_resume_keeps_counts_and_skips_duplicates`、`test_c3_resume_in_new_process_skips_completed_writes`、`test_consecutive_count_persists_in_snapshot_and_resume` |
+| C4 | `test_c4_workspace_change_invalidates_old_state_and_stays_blocked`、`test_plan_resume_priority_and_workspace_change` |
+| A1 | `test_a1_denied_call_is_traceable_with_rule_and_actor` |
+| A2 | `test_a2_run_reconstruction_and_hash_chain`、`test_step_error_is_audited_when_gate_denies`、`test_tampering_breaks_verification`、`test_truncated_or_emptied_audit_is_detected` |
+| H1 | `test_h1_final_answer_without_evidence_is_rejected`、`test_self_reported_note_never_satisfies_completion`、`test_h1_self_reported_evidence_cannot_complete`、`test_unaccepted_run_moves_model_text_to_raw_output`、`test_halt_path_preserves_last_model_text_in_raw_output` |
+| H2 | `test_h2_stale_evidence_blocks_completion`、`test_completion_requires_current_evidence`、`test_completion_rejects_stale_evidence`、`test_completion_uses_latest_evidence_not_history`、`test_cancelled_or_timed_out_evidence_never_passes`、`test_terminated_evidence_never_passes` |
 | H3 | `test_h3_budget_stop_has_explicit_reason` |
 | T1 | 全量 `pytest -q` |
 | T2 | 可选真实模型示例（P1，不进默认收集） |
@@ -849,8 +859,20 @@ final_answer 到达
 
 ```text
 guarded_coding_harness/
+├── scripts/
+│   ├── _shared.py
+│   ├── demo_run.py
+│   ├── real_model_run.py
+│   ├── real_model_approval_run.py
+│   ├── real_model_open_run.py
+│   └── harness_cli.py
 ├── src/
 │   ├── contracts.py
+│   ├── policy.py
+│   ├── runtime.py
+│   ├── tools.py
+│   ├── completion.py
+│   ├── agent.py
 │   ├── sandbox.py
 │   ├── state_store.py
 │   ├── checkpoint.py
@@ -887,7 +909,8 @@ guarded_coding_harness/
 | `required_scopes` | `HarnessPolicy` | `("target",)` | 完成检查所需范围 |
 | `suites` | `HarnessPolicy` | target/boundary/regression | 三个 pytest 套件 |
 | 预算 | `HarnessPolicy` | 12/40/10/8/180 | 见 10.1 |
-| `repeat_limit` | `HarnessPolicy` | 2 | 第 3 次拦截 |
+| `repeat_limit_write` / `repeat_limit_read` / `repeat_limit_control` | `HarnessPolicy` | 2 / 6 / 8 | 按风险分级的累计上限（第 limit+1 次拦截） |
+| `repeat_limit_consecutive` | `HarnessPolicy` | 2 | 连续上限（相同签名相邻第 3 次拦截） |
 | `command_timeout` | `HarnessPolicy` | 30 s | 与 Sandbox 默认一致 |
 | 可写区 | `Sandbox` | `artifacts/` + 目标源码 | 测试目录只读 |
 | 日志目录 | `Sandbox` | `artifacts/.harness/logs` | 全量输出 |

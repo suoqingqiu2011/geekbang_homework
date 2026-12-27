@@ -36,6 +36,7 @@ def test_g1_missing_argument_never_calls_handler(workspace, monkeypatch):
     decisions = [item for item in harness.audit.records() if item["event"] == "gate.decision"]
     assert decisions and decisions[0]["decision"] == Decision.DENY.value
     assert decisions[0]["detail"]["error"]["code"] == "missing_argument"
+    assert "" not in harness.state.data["ledger"]
 
 
 def test_g1_wrong_type_never_calls_handler(workspace, monkeypatch):
@@ -66,7 +67,56 @@ def test_g2_third_identical_call_is_blocked_before_handler(workspace, monkeypatc
     verdicts = [item for item in harness.audit.records() if item["event"] == "gate.decision"]
     assert len(verdicts) == 3
     assert verdicts[-1]["decision"] == Decision.DENY.value
-    assert verdicts[-1]["rule"] == "repeat_limit"
+    assert verdicts[-1]["rule"] == "repeat_limit_cumulative"
+
+
+def test_g2_default_policy_blocks_third_identical_call(workspace, monkeypatch):
+    """默认策略（repeat_limit_read=6）下，连续三个同参读取在第三次被执行前拦截。"""
+    script = [call("read_file", path="src/app.py") for _ in range(3)]
+    harness, _ = make_harness(workspace, script, max_steps=3)
+    calls = spy_handler(monkeypatch, harness.runtime, "_do_read_file")
+    harness.run("默认策略连续读取")
+    assert len(calls) == 2
+    verdicts = [item for item in harness.audit.records() if item["event"] == "gate.decision"]
+    assert len(verdicts) == 3
+    assert verdicts[-1]["decision"] == Decision.DENY.value
+    assert verdicts[-1]["rule"] == "repeat_limit_consecutive"
+    assert verdicts[-1]["detail"]["error"]["code"] == "repeat_limit_consecutive"
+
+
+def test_consecutive_limit_resets_after_different_signature(workspace, monkeypatch):
+    """连续计数只看相邻调用：中间插入不同签名后重新计数。"""
+    script = [
+        call("read_file", path="src/app.py"),
+        call("list_files", path="src"),
+        call("read_file", path="src/app.py"),
+        call("read_file", path="src/app.py"),
+        call("read_file", path="src/app.py"),
+    ]
+    harness, _ = make_harness(workspace, script, max_steps=5)
+    calls = spy_handler(monkeypatch, harness.runtime, "_do_read_file")
+    harness.run("交错读取")
+    assert len(calls) == 3
+    verdicts = [item for item in harness.audit.records() if item["event"] == "gate.decision"]
+    assert len(verdicts) == 5
+    assert verdicts[-1]["decision"] == Decision.DENY.value
+    assert verdicts[-1]["rule"] == "repeat_limit_consecutive"
+
+
+def test_batch_consecutive_limit_counts_same_read_in_one_batch(workspace):
+    """同批三个同参读取：第三次在批次内即被连续上限拒绝。"""
+    harness, _ = make_harness(workspace, [])
+    requests = [
+        ActionRequest(tool_call_id=f"c{i}", tool_name="read_file", arguments={"path": "src/app.py"}, step=1)
+        for i in range(3)
+    ]
+    verdicts = harness.gate.evaluate_batch(requests, 1)
+    assert [verdict.decision for verdict in verdicts] == [
+        Decision.ALLOW,
+        Decision.ALLOW,
+        Decision.DENY,
+    ]
+    assert verdicts[-1].rule == "repeat_limit_consecutive"
 
 
 def test_g3_unapproved_write_keeps_file_and_waits(workspace, monkeypatch):
@@ -90,11 +140,16 @@ def test_g3_unapproved_write_keeps_file_and_waits(workspace, monkeypatch):
             {"path": "src/app.py", "content": SAMPLE_SOURCE_PATCHED},
         )
     assert calls == []
+    # 无未决写入时 reconcile 必须是 no-op，不得清除 blocked 或改写状态。
+    outcome = harness.reconcile()
+    assert outcome["resolved"] == []
+    assert harness.state.status == "waiting_approval"
+    assert harness.state.blocked is not None
 
 
 def test_g4_approved_write_executes_once_then_duplicate_denied(workspace, monkeypatch):
     script = [call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED)]
-    harness, model = make_harness(workspace, script, max_steps=5, repeat_limit=3)
+    harness, model = make_harness(workspace, script, max_steps=5, repeat_limit_write=3)
     calls = spy_handler(monkeypatch, harness.runtime, "_do_write_file")
 
     first = harness.run("修复 add")
@@ -144,12 +199,12 @@ def test_batch_audit_attribution_uses_distinct_tool_call_ids(workspace):
     assert read(workspace / "src/b.py") == "B=1\n"
 
 
-def test_write_pending_retries_do_not_consume_repeat_limit(workspace):
+def test_write_pending_retries_do_not_consume_cumulative_limit(workspace):
     harness, _ = make_harness(
         workspace,
         [],
         require_write_approval=True,
-        repeat_limit=2,
+        repeat_limit_write=2,
         approval_ttl_steps=1,
         pending_retry_limit=3,
     )
@@ -198,7 +253,7 @@ def test_pending_retry_limit_blocks_repeated_approval_requests(workspace):
         [],
         require_write_approval=True,
         pending_retry_limit=2,
-        repeat_limit=2,
+        repeat_limit_write=2,
     )
 
     def write_request(call_id: str, step: int) -> ActionRequest:
@@ -230,12 +285,13 @@ def test_pending_retry_limit_blocks_repeated_approval_requests(workspace):
 
 def test_gate_duplicate_applied_includes_first_receipt(workspace):
     harness, _ = make_harness(workspace, [])
-    signature = call_signature("apply_patch", {"path": "src/app.py", "old_text": "a", "new_text": "b"})
+    arguments = {"path": "src/app.py", "old_text": "return a - b", "new_text": "return a + b"}
+    signature = call_signature("apply_patch", arguments)
     harness.state.mark_applied(signature, {"target": "src/app.py", "sha256": "abc"})
     request = ActionRequest(
         tool_call_id="call-x",
         tool_name="apply_patch",
-        arguments={"path": "src/app.py", "old_text": "a", "new_text": "b"},
+        arguments=arguments,
         step=1,
     )
     verdict = harness.gate.evaluate(request)
@@ -330,8 +386,8 @@ def test_batch_budget_denial_aborts_before_any_write(workspace):
     assert harness.state.budget_used("writes") == 0
 
 
-def test_batch_repeat_limit_counts_same_read_in_one_batch(workspace):
-    """repeat_limit 必须把同批已评估请求计入，不能靠 commit 后的台账。"""
+def test_batch_cumulative_limit_counts_same_read_in_one_batch(workspace):
+    """累计上限必须把同批已评估请求计入，不能靠 commit 后的台账。"""
     harness, _ = make_harness(workspace, [], repeat_limit_read=1)
     requests = [
         ActionRequest(tool_call_id="c1", tool_name="read_file", arguments={"path": "src/app.py"}, step=1),
@@ -340,7 +396,7 @@ def test_batch_repeat_limit_counts_same_read_in_one_batch(workspace):
     verdicts = harness.gate.evaluate_batch(requests, 1)
     assert verdicts[0].decision == Decision.ALLOW
     assert verdicts[1].decision == Decision.DENY
-    assert verdicts[1].rule == "repeat_limit"
+    assert verdicts[1].rule == "repeat_limit_cumulative"
 
 
 def test_all_tool_specs_round_trip_with_forward_defaults(workspace):
@@ -375,4 +431,125 @@ def test_all_tool_specs_round_trip_with_forward_defaults(workspace):
         verdict = harness.gate.evaluate_batch([request], 1)[0]
         assert verdict.decision is Decision.ALLOW, (name, verdict.error)
         assert request.signature == call_signature(name, {**raw_arguments, **forward_defaults}), name
+
+
+def test_approve_rejects_reapproval_without_refreshing_ttl(workspace):
+    from contracts import HarnessError
+
+    harness, _ = make_harness(
+        workspace,
+        [call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED)],
+        max_steps=3,
+    )
+    first = harness.run("修复 add")
+    assert first.status == "waiting_approval"
+    pending = harness.state.pending_items()[0]
+    approval = harness.approve(pending["tool_call_id"], ttl_steps=1)
+    with pytest.raises(HarnessError, match="禁止重复批准"):
+        harness.approve(pending["tool_call_id"], ttl_steps=99)
+    stored = harness.state.approvals()[pending["tool_call_id"]]
+    assert stored["ttl_steps"] == approval.ttl_steps == 1
+    refused = [item for item in harness.audit.records() if item["event"] == "approval.refused"]
+    assert refused and refused[-1]["rule"] == "already_approved"
+
+
+def _write_request(call_id: str, step: int = 1) -> ActionRequest:
+    return ActionRequest(
+        tool_call_id=call_id,
+        tool_name="write_file",
+        arguments={"path": "src/app.py", "content": SAMPLE_SOURCE_PATCHED},
+        step=step,
+    )
+
+
+def test_batch_pending_does_not_consume_cumulative_repeat_limit(workspace):
+    harness, _ = make_harness(
+        workspace,
+        [],
+        require_write_approval=True,
+        repeat_limit_write=2,
+        pending_retry_limit=3,
+    )
+    verdicts = harness.gate.evaluate_batch([_write_request(f"w{i}") for i in range(3)], 1)
+    assert [verdict.decision for verdict in verdicts] == [Decision.REQUIRE_APPROVAL] * 3
+    assert all(verdict.rule == "write_requires_approval" for verdict in verdicts)
+
+
+def test_batch_pending_retry_limit_is_reserved_in_batch(workspace):
+    harness, _ = make_harness(
+        workspace,
+        [],
+        require_write_approval=True,
+        repeat_limit_write=5,
+        pending_retry_limit=2,
+    )
+    verdicts = harness.gate.evaluate_batch([_write_request(f"w{i}") for i in range(3)], 1)
+    assert [verdict.decision for verdict in verdicts] == [
+        Decision.REQUIRE_APPROVAL,
+        Decision.REQUIRE_APPROVAL,
+        Decision.DENY,
+    ]
+    assert verdicts[-1].rule == "pending_retry_limit"
+
+
+def test_batch_deny_before_approval_leaves_no_pending_or_blocked(workspace):
+    harness, _ = make_harness(workspace, [])
+    requests = [
+        ActionRequest("bad", "read_file", {"path": "src/app.py", "bogus": 1}, step=1),
+        _write_request("w1"),
+    ]
+    verdicts = harness.gate.evaluate_batch(requests, 1)
+    assert [verdict.decision for verdict in verdicts] == [Decision.DENY, Decision.REQUIRE_APPROVAL]
+    harness.gate.commit_batch(requests, verdicts, 1, charge_side_effects=False)
+    assert harness.state.pending_items() == []
+    assert harness.state.blocked is None
+    assert not [item for item in harness.audit.records() if item["event"] == "approval.requested"]
+
+
+def test_batch_same_signature_pending_keeps_exception_id_aligned(workspace):
+    harness, _ = make_harness(
+        workspace,
+        [],
+        require_write_approval=True,
+        repeat_limit_write=5,
+        pending_retry_limit=3,
+    )
+    requests = [_write_request("w1"), _write_request("w2")]
+    verdicts = harness.gate.evaluate_batch(requests, 1)
+    assert [verdict.decision for verdict in verdicts] == [Decision.REQUIRE_APPROVAL] * 2
+    harness.gate.commit_batch(requests, verdicts, 1, charge_side_effects=False)
+    pending = harness.state.pending_items()
+    assert [item["tool_call_id"] for item in pending] == ["w1"]
+
+
+def test_apply_patch_precheck_requires_unique_match_before_approval(workspace, monkeypatch):
+    harness, _ = make_harness(
+        workspace,
+        [call("apply_patch", path="src/app.py", old_text="不存在的片段", new_text="x")],
+        max_steps=2,
+    )
+    calls = spy_handler(monkeypatch, harness.runtime, "_do_apply_patch")
+    result = harness.run("无效补丁")
+    assert calls == []
+    assert result.status != "waiting_approval"
+    assert harness.state.pending_items() == []
+    assert harness.state.approvals() == {}
+    decisions = [item for item in harness.audit.records() if item["event"] == "gate.decision"]
+    assert decisions
+    assert decisions[0]["decision"] == Decision.DENY.value
+    assert decisions[0]["rule"] == "pre_check"
+    assert decisions[0]["detail"]["error"]["code"] == "pre_check_failed"
+
+
+def test_batch_early_denied_request_reserves_tool_calls_slot(workspace):
+    harness, _ = make_harness(workspace, [], max_tool_calls=1)
+    requests = [
+        ActionRequest("bad", "read_file", {"path": "src/app.py", "bogus": 1}, step=1),
+        ActionRequest("ok", "inspect_workspace", {}, step=1),
+    ]
+    verdicts = harness.gate.evaluate_batch(requests, 1)
+    assert verdicts[0].decision is Decision.DENY
+    assert verdicts[0].error.code == "unknown_argument"
+    assert verdicts[1].decision is Decision.DENY
+    assert verdicts[1].error.code == "budget_exceeded"
 

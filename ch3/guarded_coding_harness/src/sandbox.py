@@ -463,8 +463,10 @@ class Sandbox:
                     job = None
                 duration = time.monotonic() - start
         finally:
-            # 进程结束后立即清空活跃 PID：非运行态的 cancel() 不会拿旧 PID 误杀无关进程。
+            # 进程结束后立即清空活跃 PID；只有仍存活的进程才保留 recent_pid 供取消收尾确认。
             self.last_pid = None
+            if self.recent_pid is not None and not is_process_alive(self.recent_pid):
+                self.recent_pid = None
 
         try:
             with open(log_path, "r", encoding="utf-8", errors="replace") as handle:

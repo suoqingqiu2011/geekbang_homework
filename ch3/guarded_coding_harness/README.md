@@ -2,18 +2,60 @@
 
 基于 [smolagents](https://github.com/huggingface/smolagents) `ToolCallingAgent` 的受控编码执行框架。它不改写内核，在 `process_tool_calls` 拦截缝完成参数校验、权限与路径约束、风险分级、写审批、重复调用拦截、预算控制；`ToolRuntime.invoke` 作为唯一受支持的工具执行入口，会复核 Gate 在本批次签发的 `ALLOW` 决策，绕过 `agent.run` 直接调用工具会被拒绝。每一步的决策、写入、测试证据、Checkpoint 和审计链都会落盘。
 
-完成契约只认真实测试证据（`kind` 为 `test` / `test_run`，且 `returncode == 0`、指纹与当前工区一致）；`note`、`finding`、`check` 等自报记录不能作为交付物。
+完成契约只认真实测试证据（`kind` 为 `test` / `test_run`，且 `returncode == 0`、指纹与当前工区一致），且要求不存在未决写入/测试意图（需先 `reconcile` / `abandon_tests`）；`note`、`finding`、`check` 等自报记录不能作为交付物。
 
 **核心保证**
 
 - **唯一受支持入口**：`ToolRuntime.invoke` 只执行 Gate 在本批次签发 `ALLOW` 的工具调用；绕过 `agent.run` 直接调用会被拒绝。
-- **审批**：批准票绑定「签名 + 工区指纹 + 步骤」；审批挂起不消耗 `repeat_limit`，重复挂起由 `pending_retry_limit` 约束。
-- **重复上限**：按风险分级（写 2 / 读 6 / 控制类 8），按 run 累计。
+- **审批**：批准票绑定「签名 + 工区指纹 + 步骤」；审批挂起不消耗重复计数（`repeat_limit_*`），重复挂起由 `pending_retry_limit` 约束。
+- **重复上限**：两个维度——按风险分级的 run 累计上限（`repeat_limit_write=2` / `repeat_limit_read=6` / `repeat_limit_control=8`），以及连续同签名上限（`repeat_limit_consecutive=2`，默认第 3 次在执行前拦截）。
 - **沙箱与预算**：路径/命令约束、超时与进程树清理；`max_*` 预算在批次内预占。
 - **完成与审计**：完成只认当前指纹的真实测试证据；审计链 append-only 且可用 `audit.verify()` 校验。
 
+**验收对照（G1–T2）**
+
+表内测试函数位于 `tests/` 下；运行记录明细见 [run-records.md](../docs/run-records.md)，审计明细见 [audit-record.md](../docs/audit-record.md)。
+
+| 编号 | 测试函数 | 相关运行记录（示意） | 结论 |
+|---|---|---|---|
+| G1 | `test_gate.py::test_g1_missing_argument_never_calls_handler`、`test_g1_wrong_type_never_calls_handler` | —（单测） | ✅ 明确错误，handler 0 次 |
+| G2 | `test_gate.py::test_g2_default_policy_blocks_third_identical_call`、`test_g2_third_identical_call_is_blocked_before_handler`、`test_consecutive_limit_resets_after_different_signature`、`test_batch_consecutive_limit_counts_same_read_in_one_batch` | [记录 D](../docs/run-records.md#record-d) | ✅ 默认配置第 3 次拦截，handler 2 次 |
+| G3 | `test_gate.py::test_g3_unapproved_write_keeps_file_and_waits` | [记录 A](../docs/run-records.md#record-a) · [记录 C](../docs/run-records.md#record-c) | ✅ WAITING_APPROVAL，目标文件不变 |
+| G4 | `test_gate.py::test_g4_approved_write_executes_once_then_duplicate_denied` | [记录 A](../docs/run-records.md#record-a) | ✅ 第一次只执行一次，第二次 `duplicate_write` |
+| S1 | `test_sandbox.py::test_s1_dotdot_escape_and_sensitive_targets_are_rejected`、`test_gate.py::test_s1_path_escape_is_denied_before_handler` | —（单测） | ✅ 越界拒绝，handler 不执行 |
+| S2 | `test_sandbox.py::test_s2_writable_zones_and_prefix_impostors`、`test_s2_symlink_escape_is_rejected_when_supported`、`test_s2_gate_denies_sensitive_target_with_audit`、`test_walk_based_read_tools_skip_link_escape`、`test_walk_based_read_tools_do_not_expose_sensitive_files` | —（单测，Windows 用 junction） | ✅ 真实落点校验 + Gate 拒绝审计留痕 |
+| S3 | `test_sandbox.py::test_s3_commands_outside_whitelist_and_metachars_are_rejected`、`test_s3_out_of_zone_cwd_is_rejected`、`test_gate.py::test_gate_rejects_unconfigured_test_scope` | —（单测） | ✅ 配置外命令不执行 |
+| S4 | `test_sandbox.py::test_s4_timeout_kills_process_tree`、`test_s4_cancel_kills_process_group`、`test_harness_loop.py::test_s4_cancel_through_harness_kills_process` | —（单测） | ✅ 进程组真实终止 |
+| C1 | `test_harness_loop.py::test_c1_checkpoint_after_every_safe_step`、`test_state_checkpoint.py::test_c1_checkpoint_carries_plan_evidence_budget_and_pending` | [Checkpoint 恢复记录](../docs/run-records.md#checkpoint-recovery) | ✅ 含 run/step/plan/证据/预算/待审批 |
+| C2 | `test_harness_loop.py::test_c2_unknown_write_requires_reconcile_then_release`、`test_c2_real_crash_after_write_then_reconcile_and_resume`、`test_state_checkpoint.py::test_plan_resume_open_write_requires_reconcile`、`test_plan_resume_write_caused_workspace_change_requires_reconcile` | —（单测） | ✅ `UNKNOWN_RESULT`，不自动重放 |
+| C3 | `test_harness_loop.py::test_c3_fresh_instance_resume_keeps_counts_and_skips_duplicates`、`test_state_checkpoint.py::test_c3_resume_in_new_process_skips_completed_writes`、`test_consecutive_count_persists_in_snapshot_and_resume` | [记录 A](../docs/run-records.md#record-a) · [Checkpoint 恢复记录](../docs/run-records.md#checkpoint-recovery) | ✅ 新进程恢复，不重复写入，计数不清零 |
+| C4 | `test_harness_loop.py::test_c4_workspace_change_invalidates_old_state_and_stays_blocked`、`test_state_checkpoint.py::test_plan_resume_priority_and_workspace_change` | —（单测） | ✅ 旧证据/审批失效并保持 blocked |
+| A1 | `test_audit.py::test_a1_denied_call_is_traceable_with_rule_and_actor` | [审计记录](../docs/audit-record.md) | ✅ 含 rule/decision/actor/toolCallId |
+| A2 | `test_audit.py::test_a2_run_reconstruction_and_hash_chain`、`test_step_error_is_audited_when_gate_denies`、`test_tampering_breaks_verification`、`test_truncated_or_emptied_audit_is_detected` | [记录 A 审计时间线](../docs/audit-record.md#record-a-timeline) | ✅ Gate/Sandbox/State/Approval/结果可关联 |
+| H1 | `test_completion.py::test_h1_final_answer_without_evidence_is_rejected`、`test_self_reported_note_never_satisfies_completion`、`test_harness_loop.py::test_h1_self_reported_evidence_cannot_complete`、`test_unaccepted_run_moves_model_text_to_raw_output`、`test_halt_path_preserves_last_model_text_in_raw_output` | [五套记录](../docs/run-records.md)（均只认真实测试证据） | ✅ 未验收 `output=None`，`raw_output` 仅留档 |
+| H2 | `test_harness_loop.py::test_h2_stale_evidence_blocks_completion`、`test_completion.py::test_completion_requires_current_evidence`、`test_completion_rejects_stale_evidence`、`test_completion_uses_latest_evidence_not_history`、`test_cancelled_or_timed_out_evidence_never_passes`、`test_terminated_evidence_never_passes` | [记录 A](../docs/run-records.md#record-a)（证据指纹 = 终态指纹） | ✅ 旧测试证据失效，必须重跑 |
+| H3 | `test_harness_loop.py::test_h3_budget_stop_has_explicit_reason` | [记录 D](../docs/run-records.md#record-d)（预算 used/limits） | ✅ 明确 `stop_reason`，不伪装成功 |
+| T1 | 全部 102 个用例：`python -m pytest -q` | [pytest-q.txt](../artifacts/pytest-q.txt) | ✅ `102 passed` |
+| T2 | `scripts/real_model_run.py`、`scripts/real_model_approval_run.py`、`scripts/real_model_open_run.py` | [记录 B/C/D](../docs/run-records.md) | ✅ 产物、Diff、测试记录、审计互证 |
+
+> G2 / H3 等拒绝或停机行为的直接证据是对应测试函数；「相关运行记录（示意）」列只用于定位可对照的运行链路。
+
+## 文档关系
+
+本文（`guarded_coding_harness/README.md`）是项目唯一总入口；其余独立文档均从本文链接进入，并各自回链本文：
+
+| 文档 | 角色 | 与本文的参考关系 |
+|---|---|---|
+| [README.md](README.md) | 总入口 | 环境、安装、快速开始、编程 API、运行时产物、测试、目录与安全边界 |
+| [docs/cli-guide.md](../docs/cli-guide.md) | CLI / REPL 独立说明 | 展开本文 §3.5 的完整命令、REPL 交互与演示步骤；引用本文的公共 API、产物目录与验收编号 |
+| [docs/run-records.md](../docs/run-records.md) | 运行与恢复记录 | 存放记录 A–D 明细、LF 哈希一致性与 Checkpoint 恢复证据；本文 §5.2 仅保留摘要并链接到该文档 |
+| [docs/audit-record.md](../docs/audit-record.md) | 审计记录 | 存放 `audit.jsonl` 结构、哈希链/头锚点校验与记录 A 时间线；本文 A1/A2 验收项链接到该文档 |
+| [docs/SPEC.md](../docs/SPEC.md) | 规格设计书 | 需求与设计依据；本文与实现按其实施并在差异处同步修正 |
+| [docs/q3.md](../docs/q3.md) | 作业原始要求 | 本文文首 G1–T2 验收对照表与交付清单的来源 |
+
 **文档导航**
 
+- [文档关系](#文档关系)
 - [1. 环境要求](#1-环境要求)
 - [2. 安装依赖](#2-安装依赖)
 - [3. 快速开始](#3-快速开始)
@@ -22,6 +64,11 @@
 - [6. 测试使用指南](#6-测试使用指南)
 - [7. 项目目录结构（代码文件）](#7-项目目录结构代码文件)
 - [8. 安全边界与已知限制](#8-安全边界与已知限制)
+- [CLI 与 REPL 使用说明](../docs/cli-guide.md)
+- [运行记录与 Checkpoint 恢复记录](../docs/run-records.md)
+- [审计记录](../docs/audit-record.md)
+- [规格设计书 SPEC](../docs/SPEC.md)
+- [作业原始要求 q3.md](../docs/q3.md)
 
 ---
 
@@ -74,7 +121,7 @@ Git Bash（Windows 上激活脚本在 `Scripts/` 下，不是 Linux 的 `bin/`�
 ```bash
 # Git Bash
 python -m venv .venv
-source ./.venv/Scripts/activate
+source ./.venv/bin/activate
 ```
 
 如果 PowerShell 报「禁止运行脚本」：
@@ -87,7 +134,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ```bash
 # Git Bash
-./.venv/Scripts/python.exe -m pip install --upgrade pip
+./.venv/bin/python.exe -m pip install --upgrade pip
 ```
 
 ```powershell
@@ -137,6 +184,10 @@ python -m pip install "pytest>=8"
 python -m pip install -e ".[test]"
 ```
 
+```powershell
+python -m pip install -e ".[test]"
+```
+
 ### 2.3 验证安装
 
 ```powershell
@@ -161,7 +212,7 @@ python -m pytest --collect-only
 
 - `sys.executable` 指向 `.../guarded_coding_harness/.venv/Scripts/python.exe`；
 - `smolagents.__file__` 指向 `.../ch3/smolagents/src/smolagents/__init__.py`（本地 editable 源码，而非 `site-packages`）；
-- `pytest --collect-only` 显示 `78 tests collected`。
+- `pytest --collect-only` 显示 `102 tests collected`。
 
 ---
 
@@ -193,7 +244,7 @@ run_id=... status=completed step=...
 - `logs/*.log`：测试进程输出
 - `run-summary.md`：计划、快照清单、审计时间线
 
-### 3.2 真实模型演示（可选，需要 DeepSeek API Key）
+### 3.2 真实模型演示（可选，需要在.env 中填写 DeepSeek API Key）
 
 ```powershell
 # PowerShell：$env: 前缀设置当前会话的环境变量
@@ -219,7 +270,7 @@ Copy-Item .env.example .env
 cp .env.example .env
 ```
 
-`real_model_run.py` 与 3.3 的 `real_model_approval_run.py` 都会自动加载 `guarded_coding_harness/.env`（若不存在则回退到 `ch3/.env`），且**已存在的进程环境变量优先**。因此把 Key 写入 `.env` 后即可直接运行，无需再 `export` 或 `source`；上面手动设置变量的方式仍然有效，可用来临时覆盖 `.env` 中的值。
+`real_model_run.py`、3.3 的 `real_model_approval_run.py` 与 3.4 的 `real_model_open_run.py` 都会自动加载 `guarded_coding_harness/.env`（若不存在则回退到 `ch3/.env`），且**已存在的进程环境变量优先**。因此把 Key 写入 `.env` 后即可直接运行，无需再 `export` 或 `source`；上面手动设置变量的方式仍然有效，可用来临时覆盖 `.env` 中的值。
 
 可选环境变量：
 
@@ -230,16 +281,21 @@ cp .env.example .env
 
 产物写入 `ch3/artifacts/real-model-demo/`。脚本会驱动真实的 read → write → test → final_answer 流程，并在 `run-summary.md` 中给出 Diff、测试日志尾部、证据指纹与审计时间线。
 
-> 注意：脚本启动时会清理上一轮的 `audit.jsonl`、`audit.jsonl.head`、`state.json`、`checkpoints`、`logs`、`run-summary.md`，只保留最新一次运行。
+> 注意：脚本启动时会清理上一轮的 `audit.jsonl`、`audit.jsonl.head`、`state.json`、`checkpoints`、`logs`、`run-summary.md` 与 `workspace`，只保留最新一次运行。
 
-### 3.3 真实模型 + 完整审批流程（可选，需要 DeepSeek API Key）
+### 3.3 真实模型 + 完整审批流程（可选，需要在.env 中填写 DeepSeek API Key）
 
 `real_model_approval_run.py` 与 3.2 的演示相反，保持 `require_write_approval=True`，因此会真实经历
 `run → waiting_approval → approve → resume → completed` 的完整停机链路（含暂停、对账等中间态）。
 
 ```bash
-# Git Bash 与 PowerShell 均可：脚本内部用 pathlib 拼接路径，不受分隔符影响
+# Git Bash：脚本内部用 pathlib 拼接路径，不受分隔符影响
 python scripts/real_model_approval_run.py
+```
+
+```powershell
+# PowerShell
+.\.venv\Scripts\python.exe scripts\real_model_approval_run.py
 ```
 
 该脚本会自动加载 `guarded_coding_harness/.env`（若不存在则回退到 `ch3/.env`），**已存在的进程环境变量优先**。
@@ -249,7 +305,7 @@ python scripts/real_model_approval_run.py
 
 ```text
 已加载环境变量文件: C:\projet\homework\ch3\guarded_coding_harness\.env
-run_id=17941258937740001ba7aaf48 status=completed stop_reason=completed
+run_id=17981055451780001418ed5f4 status=completed stop_reason=completed
 approvals=1 rounds=2
 summary=C:\projet\homework\ch3\artifacts\real-model-approval-demo\run-summary.md
 ```
@@ -293,7 +349,7 @@ T2 关闭审批是有意为之：审批→resume 的中断恢复已由离线演�
 | 维度 | T2 | T3 |
 |---|---|---|
 | 产物目录 | `ch3/artifacts/real-model-demo/` | `ch3/artifacts/real-model-approval-demo/` |
-| 启动清理范围 | 5 项（不含 `workspace`） | 6 项（含 `workspace`，完全重建） |
+| 启动清理范围 | 7 项（含 `workspace`，完全重建） | 7 项（含 `workspace`，完全重建） |
 | TASK 提示词 | 4 步指令 | 额外附加「审批提示」：恢复后必须**原样重发**同一 `write_file`（`path` 与 `content` 完全一致）才能放行 |
 | `drive()` 循环上限 | 固定 20 轮 | 参数化，默认 12，可用 `HARNESS_MAX_ROUNDS` 调整 |
 | 审批记录 | `approve()` 返回值直接丢弃 | 收集到 `approvals` 列表（`signature`、`target`、`granted_step`、`ttl_steps`、`fingerprint`） |
@@ -306,13 +362,52 @@ T2 关闭审批是有意为之：审批→resume 的中断恢复已由离线演�
 | 项目 | T2 | T3 |
 |---|---|---|
 | 终态 | `completed` | `completed` |
-| 步数 / 工具调用 | `4 / 4` | `5 / 5` |
+| 步数 / 工具调用 | `4 / 4` | `6 / 5` |
 | 写入 / 测试次数 | `writes=1`、`test_runs=1` | `writes=1`、`test_runs=1` |
 | 审批次数 | `0` | `1` |
 | 驱动轮次 | `1`（无停机） | `2`（停机 1 次 + 恢复 1 次） |
-| 审计事件数 | `15` | `22`（多出 `approval.requested`、`approval.granted`、`resume.plan`、`run.start(resume)` 等） |
+| 审计事件数 | `15` | `23`（多出 `approval.requested`、`approval.granted`、`resume.plan`、`run.start(resume)` 等） |
 
 两者的职责因此可以概括为：**T2 验证「真实模型 + 自动防护」**（Gate 参数校验与风险分级、Sandbox 路径约束、预算、审计哈希链、完成契约），**T3 在此之上验证「真实模型 + 人工审批闭环」**——审批绑定写入签名与工作区指纹，停机后必须重发同一写入才放行，其余防护同样生效。
+
+### 3.4 真实模型 + 开放式任务（可选，需要在.env 中填写 DeepSeek API Key）
+
+与 3.2 / 3.3 的四步提示词不同，`real_model_open_run.py` 只给出目标：
+
+> 修复本仓库中行为不正确的 add 函数，并验证修复结果。请自行决定探索、修改与验证的步骤。
+
+提示词不指定工具顺序、不禁止 `inspect_workspace`、也不提示「不要重复调用」，模型需要自己决定如何探索仓库、用 `read_file` 还是 `search_code`、用 `write_file` 还是 `apply_patch`、何时运行测试与提交 `final_answer`。脚本不覆盖 `repeat_limit_*` 默认值（`repeat_limit_write=2` / `repeat_limit_read=6` / `repeat_limit_control=8` / `repeat_limit_consecutive=2`），因此也是真实模型下对默认门禁的回归检验。
+
+```bash
+# Git Bash
+python scripts/real_model_open_run.py
+```
+
+```powershell
+# PowerShell
+.\.venv\Scripts\python.exe scripts\real_model_open_run.py
+```
+
+产物写入 `ch3/artifacts/real-model-open-demo/`；`run-summary.md` 额外包含「自主探索轨迹」表——从 `gate.decision` 提取每次调用的工具、参数、判定规则，可直接核对模型是否自主完成了 `list_files → read_file → read_file → read_file → apply_patch → run_test → final_answer`，以及是否有调用被 Gate 拒绝。
+
+> 该脚本只作为脚本 + 运行记录提供，不放入 pytest：真实模型输出具有非确定性。一次实测记录（run_id `17981055618160001dad53894`，status=completed，step=5，tool_calls=7）见 `ch3/artifacts/real-model-open-demo/run-summary.md`。
+
+### 3.5 交互式 CLI 与 REPL（`harness_cli.py`）
+
+`harness_cli.py` 在 `GuardedHarness` 公共 API 之上提供两类终端用法：子命令模式（`run` / `resume` / `status` / `audit` / `approve` / `reject` / `reconcile` / `abandon-tests`）与交互式 REPL（`repl`）。默认工作区为 `ch3/artifacts/cli-demo/workspace`，产物写入 `ch3/artifacts/cli-demo/`；`--scripted` 使用离线 `ScriptedModel`，去掉后走真实模型。
+
+```bash
+cd /c/projet/homework/ch3/guarded_coding_harness
+./.venv/bin/python.exe scripts/harness_cli.py --scripted repl
+```
+
+```powershell
+cd C:\projet\homework\ch3\guarded_coding_harness
+.\.venv\Scripts\python.exe scripts\harness_cli.py --scripted repl
+```
+
+- 完整命令顺序、REPL 输入速查、审批/对账交互、退出码与两套演示步骤已拆分到 [CLI 与 REPL 使用说明](../docs/cli-guide.md)。
+- 产物目录与五套运行记录对照见本文 §5.2；运行/恢复记录见 [run-records.md](../docs/run-records.md)，审计明细见 [audit-record.md](../docs/audit-record.md)。
 
 ---
 
@@ -366,6 +461,8 @@ print(result.status, result.stop_reason, result.step)
 print(result.to_dict())
 ```
 
+`result.output` 只承载**已通过完成契约验收**的最终答案；未验收（如达到 `max_steps`、预算耗尽、模型自报完成但无测试证据）时 `output` 恒为 `None`，模型的收尾文本移到 `result.raw_output`，避免调用方把模型自述当作交付物。`raw_output` 也会保留 `_pre_step` 停机（步数/预算/取消等 `HarnessHalt`）、模型异常路径中模型最后一条非空文本；如果停机前模型没有产生任何非空文本，则为 `None`。`to_dict()` 同时包含 `output` 与 `raw_output` 两个字段。
+
 `result.status` 取值与处理方式：
 
 | status | 含义 | 下一步 |
@@ -374,25 +471,28 @@ print(result.to_dict())
 | `waiting_approval` | 写操作等待人工审批 | `approve()` / `reject()` 后 `resume()` |
 | `paused` | 被 `pause()` 暂停 | `resume()` |
 | `waiting_reconcile` | 存在结果未知的写入 | `reconcile()` 后 `resume()` |
-| `failed` | 预算耗尽 / 步骤耗尽 / 模型错误 | 检查 `stop_reason` |
+| `failed` | 预算耗尽 / 步骤耗尽 / 模型错误（终态，`resume()` 会拒绝并保持原状态） | 检查 `stop_reason`，需新建 `run()` |
 | `cancelled` | 被 `cancel()` 取消 | 需新建实例重新 `run()` |
 
 `stop_reason` 取值：`completed`、`paused`、`cancelled`、`max_steps`、`budget_exceeded`、`approval_required`、`workspace_changed`、`unknown_result`、`policy_denied`、`model_error`。
 
 `run()` 与 `resume()` 共用同一套 `stop_reason → status` 映射（`GuardedHarness._status_for_stop`）：恢复时如果再次因预算或审批失败，得到的状态与首次运行完全一致（`budget_exceeded` → `failed`、`approval_required` → `waiting_approval`），不会出现「首次失败、恢复后卡在 reconcile」的分叉。
 
-预算与重复规则在**批次内**也会提前预占：同一批次里第二个同签名写入会被 `duplicate_write` 拒绝，`max_writes` / `max_test_runs` / `repeat_limit` 都把同批已评估请求计入；任一请求被拒时整批中止，不做部分执行（详见 4.7 末尾）。
+预算与重复规则在**批次内**也会提前预占：同一批次里第二个同签名写入会被 `duplicate_write` 拒绝，`max_writes` / `max_test_runs` / `max_tool_calls` / `repeat_limit_write` / `repeat_limit_read` / `repeat_limit_control` / `repeat_limit_consecutive` / `pending_retry_limit` 都把同批已评估请求计入（包括未知工具/参数早退的请求）；任一请求被拒时整批中止，不做部分执行（详见 4.7 末尾）。
 
-重复上限按风险分级，且只统计终态执行尝试（`ALLOW` 实际执行 / `DENY`）；`REQUIRE_APPROVAL` 不计入，审批挂起重试由 `pending_retry_limit` 单独约束：
+重复上限分两个维度，且只统计终态执行尝试（`ALLOW` 实际执行 / `DENY`）；`REQUIRE_APPROVAL` 不计入，审批挂起重试由 `pending_retry_limit` 单独约束：
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `repeat_limit` | 2 | 写操作终态尝试上限 |
-| `repeat_limit_read` | 6 | 读操作终态尝试上限 |
-| `repeat_limit_control` | 8 | 控制类终态尝试上限 |
+| `repeat_limit_write` | 2 | 写操作按 run 累计的终态尝试上限 |
+| `repeat_limit_read` | 6 | 读操作按 run 累计的终态尝试上限 |
+| `repeat_limit_control` | 8 | 控制类按 run 累计的终态尝试上限 |
+| `repeat_limit_consecutive` | 2 | 同一签名**连续**出现上限：第 `limit + 1` 次在执行前拒绝 |
 | `pending_retry_limit` | 3 | 同一写入累计审批挂起上限 |
 
-> 这些上限按 **run 累计**，不是滑动窗口：`repeat_limit` 会把被拒绝的尝试继续计入；`pending_count` 在写入成功或 reconcile-release 后不会自动复位，需要重新计数时请新建 run 或更换参数签名。
+> `repeat_limit_write` / `repeat_limit_read` / `repeat_limit_control` 按 **run 累计**，不是滑动窗口；命中时审计规则为 `repeat_limit_cumulative`（`detail.risk` 标明风险类），被拒绝的尝试继续计入；`pending_count` 在写入成功或 reconcile-release 后不会自动复位，需要重新计数时请新建 run 或更换参数签名。
+>
+> `repeat_limit_consecutive` 按**相邻调用**判定：中间插入不同签名即重新计数，命中时审计规则为 `repeat_limit_consecutive`。所以默认策略下连续三次相同 `read_file` 会在第三次被执行前拦截（G2），而 `run_test → 写 → run_test` 这类交替循环不受影响。连续状态保存在 `state.json → consecutive`，随 Checkpoint 快照进入恢复，resume 不会清零。
 
 ### 4.3 审批与恢复
 
@@ -405,10 +505,14 @@ if first.status == "waiting_approval":
 ```
 
 - `approve()` 会把审批绑定到「调用签名 + 当前工区指纹 + 步骤」，工区变化后旧审批自动失效（`WorkspaceChanged`）。
-- `reject()` 直接拒绝待审批项，并在所有待审批项都处理完后解除 `blocked`；随后可 `resume()` 让模型换方案继续（重复提交同一动作仍受 `repeat_limit` 与 `pending_retry_limit` 约束，审批挂起本身不计入 `repeat_limit`）。
+- 已批准且尚未消费/拒绝的待审批项**禁止重复 `approve()`**：再次调用会抛 `HarnessError` 并写 `approval.refused`（`rule=already_approved`），防止刷新 `granted_step` / TTL；直接 `resume()` 即可。
+- `reject()` 直接拒绝待审批项，并在所有待审批项都处理完后解除 `blocked`；随后可 `resume()` 让模型换方案继续（重复提交同一动作仍受 `repeat_limit_*` 与 `pending_retry_limit` 约束，审批挂起本身不计入重复计数）。
 - 同一写入反复提交会按签名 upsert `pending`，只保留最新一条；`pending_retry_limit` 限制累计挂起次数，超过后 Gate 返回 `DENY / pending_retry_limit`。
-- `resume()` 先取当前 run 的最新 Checkpoint 并把快照恢复进 `StateStore`；`load()` 失败（checksum 不符或文件半截）等同于「没有可恢复快照」。随后按固定优先级执行 `plan_resume()`：终态 → 未确认进程 → 未销记测试意图 → 指纹变化 → `blocked`（仅 `approval_required` 可凭有效批准票放行）→ 未决写入（转 `reconcile`）→ 预算耗尽。命中即停，不会跳过前序检查。
-- 判定为 `refuse` 时：`workspace_changed` / `unknown_result` 落到 `waiting_reconcile`，其余落到 `paused`；同时落一份 `*-resume-refused.json` 快照并抛出对应异常（`WorkspaceChanged` / `UnknownResult` / `BudgetExceeded` / `HarnessCancelled` / `PolicyDenied`）。`workspace_changed` 还会写回 `blocked`，防止二次 `resume()` 洗白。
+- 写入与测试在执行副作用前会先持久化意图（`state.json` + `write-intent` / `test-intent` Checkpoint），进程中途崩溃后可按未决写入对账或由测试意图触发 `unknown_result`，不会被当成「没发生过」重放。
+- `resume()` 先取当前 run 的最新 Checkpoint 并把快照恢复进 `StateStore`；`load()` 失败（checksum 缺失/不符或文件半截）等同于「没有可恢复快照」。随后按固定优先级执行 `plan_resume()`：终态（`completed` / `cancelled` / `failed`）→ 未确认进程 → 未销记测试意图 → 指纹变化 → `blocked`（仅 `approval_required` 可凭有效批准票放行）→ 未决写入（转 `reconcile`）→ 预算耗尽。命中即停，不会跳过前序检查。
+- 指纹变化的归因：若存在 `intent` / `uncertain` 未决写入，且其目标文件当前 sha 不等于写入前 `pre_sha256`，说明指纹变化可由“写入已落盘但结果未保存”解释，此时不判 `WORKSPACE_CHANGED`，而是进入 `reconcile` 并标记 `UNKNOWN_RESULT`；只有指纹变化无法由未决写入解释时才拒绝为 `WORKSPACE_CHANGED`。旧快照上已有的 `workspace_changed` 阻断若满足该归因，也会先进入对账。
+- 对账结论为 `EXECUTED` 且无未决项时，`reconcile()` 以当前工区刷新存档指纹基线并清除 `blocked`；旧 `evidence` / `approval` 的指纹仍为旧值，因此自动失效，模型必须重跑测试/重新审批，且已执行写入因台账 `applied=true` 不会被重放。
+- 判定为 `refuse` 时：终态保持原状态不变；`workspace_changed` / `unknown_result` 落到 `waiting_reconcile`，其余落到 `paused`；同时落一份 `*-resume-refused.json` 快照并抛出对应异常（`WorkspaceChanged` / `UnknownResult` / `BudgetExceeded` / `HarnessCancelled` / `PolicyDenied`）。`workspace_changed` 还会写回 `blocked`，防止二次 `resume()` 洗白。
 
 ### 4.4 对账未知写入
 
@@ -429,7 +533,7 @@ outcome = harness.abandon_tests(actor="ops", note="进程崩溃，测试结果�
 result = harness.resume()
 ```
 
-`abandon_tests()` 只把测试意图的 `intent` 改为 `uncertain` 并写 `test.abandoned` 审计事件，不会伪造测试结果；是否使用由人决定。未对账直接调用 `harness.run(...)` 会抛 `UnknownResult`，不会静默清空未决写入或测试意图。
+`abandon_tests()` 只把测试意图的 `intent` 改为 `uncertain` 并写 `test.abandoned` 审计事件，不会伪造测试结果；是否使用由人决定。未对账直接调用 `harness.run(...)` 会抛 `UnknownResult`，不会静默清空未决写入或测试意图。写入与测试意图在执行前均已落盘（`write-intent` / `test-intent`），因此真实崩溃窗口也会进入同一对账/销记流程。
 
 ### 4.5 暂停与取消
 
@@ -439,7 +543,9 @@ harness.cancel()   # 终止当前测试进程树，进入 cancelled
 harness.reset_cancel()  # 仅在任务未进入终态时解除取消信号；已取消任务会抛 PolicyDenied，请开全新 run
 ```
 
-取消只作用于**活跃命令**：`Sandbox.run()` 在子进程结束后立即清空 `last_pid`，另把该 PID 记入 `recent_pid` 供 `_on_halt` 事后确认 termination。因此非运行态调用 `harness.cancel()` 不会拿一个已结束的旧 PID 去杀进程（避免 PID 复用误伤无关进程）。
+取消只作用于**活跃命令**：`Sandbox.run()` 在子进程结束后立即清空 `last_pid`；仅在进程仍存活时保留 `recent_pid` 供 `_on_halt` 确认 termination，确认退出后即清空。因此非运行态调用 `harness.cancel()` 不会拿一个已结束的旧 PID 去杀进程（避免 PID 复用误伤无关进程）。
+
+任务进入 `completed` / `cancelled` / `failed` 终态后，`pause()` 与 `cancel()` 均抛出 `PolicyDenied` 且不再改写状态，避免终态被覆盖或复活；重新开始请新建 `run()`。
 
 ### 4.6 查看状态、审计与快照
 
@@ -458,11 +564,11 @@ harness.checker.check()     # -> (bool, message)
 | 工具 | 风险 | 参数 | 说明 |
 |---|---|---|---|
 | `list_files` | READ | `path="."`, `max_entries=50` | 列目录（`max_entries` 上限 500） |
-| `search_code` | READ | `pattern`, `path="."` | 文本检索：pattern ≤ 200 字符、单行截断到 2000 字符、最多扫描 2000 个文件、总时长 5s，拒绝嵌套量词 |
+| `search_code` | READ | `pattern`, `path="."` | 文本检索：pattern ≤ 200 字符、单行截断到 2000 字符、最多扫描 2000 个文件、总时长 5s；用 `re` 解析器拒绝嵌套量词、量词内分支/反向引用、量词过多与分组嵌套过深 |
 | `read_file` | READ | `path`, `start_line=1`, `max_lines=200` | 读文件（单文件上限 1 MB） |
 | `inspect_workspace` | READ | 无 | 工区摘要 |
 | `write_file` | WRITE | `path`, `content` | 原子写，需审批（可配置） |
-| `apply_patch` | WRITE | `path`, `old_text`, `new_text` | 精确替换，需审批 |
+| `apply_patch` | WRITE | `path`, `old_text`, `new_text` | 精确替换，需审批；Gate 前置校验文件存在且 `old_text` 唯一匹配 |
 | `run_test` | CONTROL | `scope` | 运行 `policy.suites` 中配置的套件 |
 | `record_evidence` | READ | `scope`, `summary`, `kind="note"`, `ok=True` | 只能记录辅助证据，不能完成交付 |
 | `update_plan` | CONTROL | `items: list[str]` | 更新计划（1–12 条） |
@@ -470,7 +576,7 @@ harness.checker.check()     # -> (bool, message)
 
 所有 READ/WRITE 路径都经过 `Sandbox.resolve()`：拒绝 `..` 逃逸、软链接逃逸、敏感目录（`.ssh`、`.aws`、`.gnupg`、`.docker`、`.kube`）、敏感文件名与后缀（`id_rsa`、`.pem`、`.key`、`.env*` 等）。`search_code` 与 `list_files` 对遍历发现的每个文件也逐个复检，敏感文件与链接逃逸不会进入模型上下文。
 
-同一批次的请求在 `commit` 前先做**批次内预占**：重复签名、写入次数、测试次数与工具调用预算都会把同批已评估的请求计入。因此「一张审批票 + 同批两条相同写入」不会执行两次，`max_writes=1` 也不会被同批两条写入突破——任一请求被拒即整批中止，不做部分执行。
+同一批次的请求在 `commit` 前先做**批次内预占**：重复签名、写入次数、测试次数、工具调用预算与审批挂起次数都会把同批已评估的请求计入。因此「一张审批票 + 同批两条相同写入」不会执行两次，`max_writes=1` 也不会被同批两条写入突破——任一请求被拒即整批中止，不做部分执行。批次中只有实际触发停机的那条 `REQUIRE_APPROVAL` 会登记 `pending` / `blocked`；若更早的请求已 `DENY`，不会留下未展示给审批人的挂起项。
 
 所有受支持的工具执行都会经过 `ToolRuntime.invoke`：它用 `call_signature(tool, arguments)` 查询 Gate 在本批次登记的决策，只有 `ALLOW` 才执行；决策缺失、`DENY`、`REQUIRE_APPROVAL` 或旧批次残留都会抛 `PolicyDenied`，并写 `tool.invoke_denied` 审计。因此 `agent.run` 是唯一受支持的入口，绕过它直接调用工具实例也无法跳过参数校验、沙箱与审批；私有 `_do_*` 方法不属于受支持入口。
 
@@ -499,689 +605,74 @@ assert ok, message
 
 `verify()` 同时校验哈希链与 `audit.jsonl.head` 锚点：删除尾部记录、清空日志、或日志与锚点长度不一致都会失败；截断后继续 `append()` 会抛 `AuditAnchorError`，不会静默重写锚点。重置运行产物时必须同时删除 `audit.jsonl` 与 `audit.jsonl.head`。
 
-> §5.2 中的三套记录均由当前代码重新生成，`audit.jsonl.head` 随每次 `append()` 同步更新，`verify()` 已验证通过；删除尾部记录、清空日志或锚点不一致都会使校验失败。
+> §5.2 列出的五套记录（记录 A–D 与 `cli-demo`）均已与当前 schema 及磁盘产物核对：`state.json` 与全部 Checkpoint 快照的顶层字段与当前 schema 一致，台账条目包含 `attempts` / `pending_count`，并带有 `consecutive` 连续计数；`audit.jsonl.head` 随每次 `append()` 同步更新，五套目录的 `verify()` 均为 `(True, "ok")`，全部快照 `checksum` 重算一致；删除尾部记录、清空日志或锚点不一致都会使校验失败。记录 A–D 为历史版本生成，尚未包含 `write-intent` / `test-intent` 边界快照；`cli-demo` 已由当前代码重新生成（`run_id=179835101756400012720b45e`），共 12 个快照，其中 `step-000004-write-intent.json` 与 `step-000006-test-intent.json` 为执行前意图快照，schema 与当前一致。
 
 ### 5.1 为什么 `ch3/artifacts` 不放在本项目内
 
-`ch3/artifacts` 存放的是**作业交付证据**（`pytest-q.txt`、三套 demo 的 `state.json` / `audit.jsonl` / `checkpoints` / `logs` / `run-summary.md`），不是 `guarded_coding_harness` 的源码或运行时依赖。保持与项目同级的原因：
+`ch3/artifacts` 存放的是**作业交付证据**：`pytest-q.txt`，以及五套运行记录——四套脚本 demo（`harness-demo`、`real-model-demo`、`real-model-approval-demo`、`real-model-open-demo`，均含 `state.json` / `audit.jsonl` / `audit.jsonl.head` / `checkpoints` / `logs` / `run-summary.md` / `workspace`）与交互式 CLI 演示 `cli-demo`（由 `harness_cli.py` 生成，用法见 [CLI 与 REPL 使用说明](../docs/cli-guide.md)，含 `state.json` / `audit.jsonl` / `audit.jsonl.head` / `checkpoints` / `logs` / `workspace`，无 `run-summary.md`）。它不是 `guarded_coding_harness` 的源码或运行时依赖。保持与项目同级的原因：
 
 | 维度 | 放在 `ch3/artifacts`（现状） | 放到 `guarded_coding_harness/artifacts` |
 |---|---|---|
-| 证据与实现分离 | 源码树只含 7 个模块、6 个测试与 3 个脚本 | 审计日志、工区副本与源码混在同一棵树 |
+| 证据与实现分离 | 源码树只含 12 个模块、6 个测试与 5 个可执行脚本（4 个 demo 脚本 + `harness_cli.py`，另含共享辅助 `_shared.py`） | 审计日志、工区副本与源码混在同一棵树 |
 | 打包边界 | 安装/打 sdist 时天然不包含证据 | 需额外配置排除，否则有把审计记录与工区副本带入发行包的风险 |
 | pytest 收集 | `testpaths = ["tests"]` 只指向项目测试 | 显式运行 `python -m pytest .` 或 IDE 自动发现时，工区内的 `workspace/tests/test_target.py` 可能被误收集 |
 | 生命周期 | demo 可整目录清理重建，不影响源码 | `clean_old_run()` 删除的是项目内目录，误删风险更高 |
 | 可重复生成 | 每次运行生成新 `run_id`，旧证据可整体归档 | 需在 `.gitignore` 与提交物之间反复权衡 |
 
-三个脚本中的 `ROOT = Path(__file__).resolve().parents[2]` 与 `DEMO_DIR = ROOT / "artifacts" / ...` 正是按此约定实现的。Harness 自身的默认运行时目录仍是工区内的 `<workspace>/artifacts/.harness/`，与交付证据目录互不影响。
+四个 demo 脚本中的 `ROOT = Path(__file__).resolve().parents[2]` 与 `DEMO_DIR = ROOT / "artifacts" / ...`，以及 `harness_cli.py` 中的 `DEFAULT_BASE = ROOT / "artifacts" / "cli-demo"`，正是按此约定实现的。Harness 自身的默认运行时目录仍是工区内的 `<workspace>/artifacts/.harness/`，与交付证据目录互不影响。
 
 ### 5.2 完整运行记录 + 审计记录 + checkpoint恢复记录
 
-以下三条记录取自仓库内已落盘的产物，可分别用 `python scripts/demo_run.py`、`python scripts/real_model_run.py` 与 `python scripts/real_model_approval_run.py` 复现。每次运行的 `run_id` 与哈希不同，但事件结构、证据契约与完成判定一致。
+`ch3/artifacts` 当前目录与记录、文档引用的一一对应关系（run_id、事件数、Checkpoint 数均以磁盘实际文件为准）：
 
-| 记录 | 模型 | 关键路径 | 用途 |
-|---|---|---|---|
-| A | `ScriptedModel` | 审批停机 → `resume()` → `completed` | 确定性验证审批、恢复、审计与 checkpoint |
-| B | `deepseek-v4-pro` | 无审批直写 → 测试 → `final_answer` | 验证真实模型在 `require_write_approval=False` 下的行为 |
-| C | `deepseek-v4-pro` | 审批 → `resume()` → `completed` | 验证真实模型 + 完整审批链路 |
+| 目录 / 文件 | 记录 | run_id | 终态 / step / tool_calls | 审计事件 | Checkpoint | 文档引用 |
+|---|---|---|---|---|---|---|
+| `ch3/artifacts/harness-demo/` | 记录 A：离线演示（`ScriptedModel`，审批停机 → `resume`） | `17981055296310001a16f2e0d` | `completed` / 5 / 5 | 23 | 8 | [run-records.md#record-a](../docs/run-records.md#record-a)、[audit-record.md#record-a-timeline](../docs/audit-record.md#record-a-timeline) |
+| `ch3/artifacts/real-model-demo/` | 记录 B：真实模型（四步提示词，无审批） | `1798105534673000198ae6a3a` | `completed` / 4 / 4 | 15 | 5 | [run-records.md#record-b](../docs/run-records.md#record-b) |
+| `ch3/artifacts/real-model-approval-demo/` | 记录 C：真实模型 + 完整审批闭环 | `17981055451780001418ed5f4` | `completed` / 6 / 5 | 23 | 9 | [run-records.md#record-c](../docs/run-records.md#record-c) |
+| `ch3/artifacts/real-model-open-demo/` | 记录 D：真实模型 + 开放式任务 | `17981055618160001dad53894` | `completed` / 5 / 7 | 19 | 6 | [run-records.md#record-d](../docs/run-records.md#record-d) |
+| `ch3/artifacts/cli-demo/` | 记录 E：交互式 CLI 演示（子命令模式，`run → q → approve → resume` 跨进程恢复） | `179835101756400012720b45e` | `completed` / 7 / 7 | 29 | 12 | [run-records.md#record-e](../docs/run-records.md#record-e)、[audit-record.md#cli-demo-timeline](../docs/audit-record.md#cli-demo-timeline)、[cli-guide.md](../docs/cli-guide.md) |
+| `ch3/artifacts/pytest-q.txt` | T1 全量测试输出 | — | `102 passed` | — | — | 本文第 6 节 |
 
-> 这三条记录是历史产物，生成时使用的策略默认值可能早于当前版本（例如风险分级重复上限、`invoke` 票据复核、`pending_retry_limit`）。事件结构与证据契约仍可复现，但请以当前代码和最新 `pytest-q.txt` 为准。
+> 上表即当前交付证据的完整清单。若重跑任一 demo 脚本或 CLI 流程，`run_id`、事件数、Checkpoint 与哈希都会变化，需要同步刷新本表、`docs/cli-guide.md` 中的实测值，以及 `docs/run-records.md` / `docs/audit-record.md` 中的 run_id、哈希与时间线，避免出现引用旧记录的说明。
 
-#### 记录 A：离线演示（`ScriptedModel`，确定性，含审批停机）
+运行记录与审计明细已拆分到 `ch3/docs/`（覆盖记录 A–D 与 CLI 演示记录 E）：
 
-产物目录：`ch3/artifacts/harness-demo/`
+- [运行记录与 Checkpoint 恢复记录](../docs/run-records.md)：脚本 demo 记录（A 离线 / B 真实模型 / C 审批 / D 开放式任务）与 CLI 演示记录 E（`run → q → approve → resume` 跨进程恢复）、LF 三方哈希一致性、记录 A 与 CLI 演示的 Checkpoint 恢复证据。
+- [审计记录](../docs/audit-record.md)：`audit.jsonl` 结构、哈希链与头锚点校验结果、记录 A 23 条事件时间线与 CLI 演示 29 条事件时间线。
+- [CLI 与 REPL 使用说明](../docs/cli-guide.md)：§3.5 的命令顺序、REPL 输入速查、审批/对账交互与两套离线演示步骤（含本次重新生成的 `cli-demo` 实测值）。
 
-| 项目 | 值 |
-|---|---|
-| run_id | `17941258738370001993a4977` |
-| session | `179412587383700023f94bcf4` |
-| task | `修复 add 函数` |
-| 驱动模型 | `ScriptedModel`（按脚本返回工具调用，不访问网络） |
-| 首次运行 | `status=waiting_approval`，`stop_reason=approval_required`（step=2） |
-| 恢复后终态 | `status=completed`，`stop_reason=completed`（step=5） |
-| 预算 used / limits | `steps 5/8`、`tool_calls 5/40`、`writes 1/3`、`test_runs 1/3`、`seconds 0/120` |
-| 工区指纹 | 开始 `fp:v1:08c7d0ee…`；写入后 `fp:v1:b2ef38b7…` |
-
-计划（`state.json → plan`，revision=1）：
-
-```text
-1. 复现 add 缺陷
-2. 修复 src/app.py
-3. 运行 target 测试
-4. 提交
-```
-
-执行序列：
-
-| step | tool_call_id | 工具 | 关键参数 | Gate 判定 | 结果 |
-|---|---|---|---|---|---|
-| 1 | `call-001` | `update_plan` | 4 条计划 | `allow` / `allowed` | `plan.update`，revision=1 |
-| 2 | `call-002` | `write_file` | `path=src/app.py` | `require_approval` / `write_requires_approval` | `run.halt`，status=`waiting_approval` |
-| — | `call-002` | 人工审批 | `actor=human`、`reason=演示审批`、`ttl_steps=3` | `approval.granted` / `approved` | 批准票绑定「签名 + 指纹 + step=2」 |
-| 3 | `call-003` | `write_file` | 与 `call-002` 同签名重发 | `allow` / `approval_granted` | `write.intent` → `write.applied` |
-| 4 | `call-004` | `run_test` | `scope=target` | `allow` / `allowed` | `test.result`，`returncode=0` |
-| 5 | `call-005` | `final_answer` | `answer=已修复 add，并完成 target 测试` | `allow` / `allowed` | `run.halt` / `completed` |
-
-写入前后哈希：`pre_sha256=828092436119…`，`post_sha256=680df8de3e5c…`。批准票的 TTL 为 3 步，`call-003` 在 step 3 重新发起，未超期；台账中该签名 `count=2`、`applied=true`，说明「第一次被拦、第二次放行一次」，没有重复执行。
-
-工区变化：
-
-```diff
---- a/src/app.py
-+++ b/src/app.py
-@@ -1,2 +1,2 @@
- def add(a, b):
--    return a - b
-+    return a + b
-```
-
-证据（唯一一条，满足完成契约：`kind=test`、`returncode=0`、指纹等于当前工区）：
-
-```json
-{
-  "seq": 1,
-  "scope": "target",
-  "kind": "test",
-  "returncode": 0,
-  "duration": 0.5077,
-  "fingerprint": "fp:v1:b2ef38b713687dda0699a3547e599dc4f6945490570859742887b84b6704de9",
-  "argv": ["C:\\projet\\homework\\ch3\\guarded_coding_harness\\.venv\\Scripts\\python.exe", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_target.py"]
-}
-```
-
-测试日志（`logs/179412587388700349b0f6a96.log`）：
-
-```text
-.                                                                        [100%]
-1 passed in 0.00s
-```
-
-Checkpoint（按 run 隔离，共 8 个）：
-
-```text
-checkpoints/17941258738370001993a4977/
-├── step-000001-after_step.json              status=running
-├── step-000002-after_step.json              status=running
-├── step-000002-approval.json                status=waiting_approval
-├── step-000002-halt-approval_required.json  status=waiting_approval
-├── step-000003-after_step.json              status=running
-├── step-000004-after_step.json              status=running
-├── step-000005-after_step.json              status=running
-└── step-000005-run_end.json                 status=completed
-```
-
-审计时间线（23 条，append-only + 哈希链）：
-
-| seq | event | decision | rule | tool_call_id |
-|---|---|---|---|---|
-| 1 | `run.start` | `start` | `run` | — |
-| 2 | `gate.decision` | `allow` | `allowed` | `call-001` |
-| 3 | `gate.batch` | `batch` | `commit` | — |
-| 4 | `plan.update` | `allow` | `update_plan` | `call-001` |
-| 5 | `gate.decision` | `require_approval` | `write_requires_approval` | `call-002` |
-| 6 | `approval.requested` | `require_approval` | `write_requires_approval` | `call-002` |
-| 7 | `gate.batch` | `batch` | `commit` | — |
-| 8 | `run.halt` | `approval_required` | `ApprovalRequired` | — |
-| 9 | `approval.granted` | `allow` | `approved` | `call-002` |
-| 10 | `resume.plan` | `resume` | `可恢复` | — |
-| 11 | `run.start` | `resume` | `resume` | — |
-| 12 | `gate.decision` | `allow` | `approval_granted` | `call-003` |
-| 13 | `gate.batch` | `batch` | `commit` | — |
-| 14 | `write.intent` | `intent` | `write_file` | `call-003` |
-| 15 | `write.applied` | `allow` | `write_file` | `call-003` |
-| 16 | `gate.decision` | `allow` | `allowed` | `call-004` |
-| 17 | `gate.batch` | `batch` | `commit` | — |
-| 18 | `test.intent` | `intent` | `run_test` | `call-004` |
-| 19 | `test.result` | `allow` | `run_test` | `call-004` |
-| 20 | `gate.decision` | `allow` | `allowed` | `call-005` |
-| 21 | `gate.batch` | `batch` | `commit` | — |
-| 22 | `final.answer` | `allow` | `final_answer` | `call-005` |
-| 23 | `run.halt` | `completed` | `run_end` | — |
-
-终态关键字段：`blocked=null`、`pending={}`、`approvals["call-002"].consumed=true`、`writes[...].state=done`、`tests[...].state=done`、`termination.unconfirmed=false`。
-
-校验结论：
-
-```python
-assert result.status == "completed"
-assert harness.checker.check() == (True, "ok")
-assert harness.audit.verify() == (True, "ok")
-assert harness.state.latest_evidence("target")["fingerprint"] == harness.sandbox.fingerprint()
-```
-
-#### 记录 B：真实模型（`deepseek-v4-pro`）
-
-产物目录：`ch3/artifacts/real-model-demo/`
-
-| 项目 | 值 |
-|---|---|
-| run_id | `179412588001600012b9feff2` |
-| session | `1794125880016000298d2f44e` |
-| model | `deepseek-v4-pro`（OpenAI 兼容接口，`temperature=0`） |
-| task | 修复 `src/app.py` 中的 `add`（`a - b` → `a + b`），按 read → write → test → final_answer 执行 |
-| 终态 | `status=completed`，`stop_reason=completed`，`step=4`，`tool_calls=4` |
-| 预算 used / limits | `steps 4/20`、`tool_calls 4/60`、`writes 1/8`、`test_runs 1/5`、`seconds 0/600` |
-| 计划 | `plan.items=[]`、`revision=0`（模型未调用 `update_plan`） |
-| 工区指纹 | 开始 `fp:v1:08c7d0ee…`；写入后 `fp:v1:637d4f22…` |
-
-该脚本使用 `require_write_approval=False`，因此**没有** `approval.requested`、`gate.decision=require_approval` 与 `run.halt=approval_required`；写操作由 Gate 直接 `allow`，但仍走 `write.intent` → `write.applied` 的落盘流程。
-
-执行序列：
-
-| step | tool_call_id | 工具 | 关键参数 | Gate 判定 | 结果 |
-|---|---|---|---|---|---|
-| 1 | `call_00_51jHZsPP9ttdJrJ5a9e15200` | `read_file` | `path=src/app.py` | `allow` / `allowed` | 读取错误实现 |
-| 2 | `call_00_dKomDzAEoYfjqxUy376Z4946` | `write_file` | `path=src/app.py` | `allow` / `allowed` | `write.intent` → `write.applied`，`post_sha256=1098a821…` |
-| 3 | `call_00_ET_NdBBSZsdHXGrw5z4ZOaO2913` | `run_test` | `scope=target` | `allow` / `allowed` | `test.result`，`returncode=0`，耗时 0.4571s |
-| 4 | `call_00_2mnNWprySknF0Oyf41A31297` | `final_answer` | `answer=已修复 add` | `allow` / `allowed` | `run.halt` / `completed` |
-
-工区变化：
-
-```diff
---- a/src/app.py
-+++ b/src/app.py
-@@ -1,2 +1,2 @@
- def add(a, b):
--    return a - b
-+    return a + b
-```
-
-证据（唯一一条）：
-
-```json
-{
-  "seq": 1,
-  "scope": "target",
-  "kind": "test",
-  "returncode": 0,
-  "duration": 0.4571,
-  "fingerprint": "fp:v1:637d4f2242dcf639e9ec260ae76ca3aab20da1fbd72dfb000d78f7ddc0630896",
-  "argv": ["C:\\projet\\homework\\ch3\\guarded_coding_harness\\.venv\\Scripts\\python.exe", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_target.py"]
-}
-```
-
-测试日志（`logs/17941258843490019b9d3059e.log`）：
-
-```text
-.                                                                        [100%]
-1 passed in 0.00s
-```
-
-Checkpoint（共 5 个）：
-
-```text
-checkpoints/179412588001600012b9feff2/
-├── step-000001-after_step.json  status=running
-├── step-000002-after_step.json  status=running
-├── step-000003-after_step.json  status=running
-├── step-000004-after_step.json  status=running
-└── step-000004-run_end.json     status=completed
-```
-
-审计时间线（15 条）：
-
-| seq | event | decision | rule | tool_call_id |
-|---|---|---|---|---|
-| 1 | `run.start` | `start` | `run` | — |
-| 2 | `gate.decision` | `allow` | `allowed` | `call_00_51jHZsPP9ttdJrJ5a9e15200` |
-| 3 | `gate.batch` | `batch` | `commit` | — |
-| 4 | `gate.decision` | `allow` | `allowed` | `call_00_dKomDzAEoYfjqxUy376Z4946` |
-| 5 | `gate.batch` | `batch` | `commit` | — |
-| 6 | `write.intent` | `intent` | `write_file` | `call_00_dKomDzAEoYfjqxUy376Z4946` |
-| 7 | `write.applied` | `allow` | `write_file` | `call_00_dKomDzAEoYfjqxUy376Z4946` |
-| 8 | `gate.decision` | `allow` | `allowed` | `call_00_ET_NdBBSZsdHXGrw5z4ZOaO2913` |
-| 9 | `gate.batch` | `batch` | `commit` | — |
-| 10 | `test.intent` | `intent` | `run_test` | `call_00_ET_NdBBSZsdHXGrw5z4ZOaO2913` |
-| 11 | `test.result` | `allow` | `run_test` | `call_00_ET_NdBBSZsdHXGrw5z4ZOaO2913` |
-| 12 | `gate.decision` | `allow` | `allowed` | `call_00_2mnNWprySknF0Oyf41A31297` |
-| 13 | `gate.batch` | `batch` | `commit` | — |
-| 14 | `final.answer` | `allow` | `final_answer` | `call_00_2mnNWprySknF0Oyf41A31297` |
-| 15 | `run.halt` | `completed` | `run_end` | — |
-
-#### 记录 C：真实模型 + 完整审批流程（`deepseek-v4-pro`，`require_write_approval=True`）
-
-产物目录：`ch3/artifacts/real-model-approval-demo/`
-
-| 项目 | 值 |
-|---|---|
-| run_id | `17941258937740001ba7aaf48` |
-| session | `179412589377400022a883d42` |
-| model | `deepseek-v4-pro`（OpenAI 兼容接口，`temperature=0`） |
-| task | 修复 `src/app.py` 中的 `add`（`a - b` → `a + b`），按 read → write（审批）→ test → final_answer 执行 |
-| 首次运行 | `status=waiting_approval`，`stop_reason=approval_required`（step=2，`writes=0`） |
-| 恢复后终态 | `status=completed`，`stop_reason=completed`，`step=5`，`tool_calls=5` |
-| 预算 used / limits | `steps 5/20`、`tool_calls 5/60`、`writes 1/8`、`test_runs 1/5`、`seconds 0/600` |
-| 计划 | `plan.items=[]`、`revision=0`（模型未调用 `update_plan`） |
-| 工区指纹 | 开始 `fp:v1:08c7d0ee…`；写入后 `fp:v1:b2ef38b7…` |
-| 审批 | 1 次，`granted_step=2`、`ttl_steps=8`、`signature=sig:fc3bd1fc…`、`consumed=true` |
-
-该脚本使用 `require_write_approval=True`，因此完整经历 `run → waiting_approval → approve → resume → completed`。批准票绑定「写入签名 + 工作区指纹 + 授予步号」，恢复后模型必须**原样重发**同一 `write_file`（`path` 与 `content` 完全一致）才会命中 `approval_granted`，其余防护（Sandbox、预算、审计、完成契约）全部生效。
-
-执行序列：
-
-| step | tool_call_id | 工具 | 关键参数 | Gate 判定 | 结果 |
-|---|---|---|---|---|---|
-| 1 | `call_00_v2CNDfut59UX4eRyHCJ18121` | `read_file` | `path=src/app.py` | `allow` / `allowed` | 读取错误实现 |
-| 2 | `call_00_pfERiyPxtHRVORLV7gRA4000` | `write_file` | `path=src/app.py` | `require_approval` / `write_requires_approval` | `approval.requested` → `run.halt`，status=`waiting_approval` |
-| — | `call_00_pfERiyPxtHRVORLV7gRA4000` | 人工审批 | `actor=human`、`reason=端到端脚本自动批准`、`ttl_steps=8` | `approval.granted` / `approved` | 批准票绑定「签名 + 指纹 + step=2」 |
-| 3 | `call_00_Gf7c7j99rofX43ntyXnZ1191` | `write_file` | 与上一条同签名重发 | `allow` / `approval_granted` | `write.intent` → `write.applied`，`post_sha256=680df8de…` |
-| 4 | `call_00_uLDa6ogeZ7EfxiZVzrUw5442` | `run_test` | `scope=target` | `allow` / `allowed` | `test.result`，`returncode=0`，耗时 0.5083s |
-| 5 | `call_00_ET_k63lFXKELRnJHGY2dTP82475` | `final_answer` | `answer=已修复 add` | `allow` / `allowed` | `run.halt` / `completed` |
-
-写入前后哈希：`pre_sha256=828092436119…`，`post_sha256=680df8de3e5c…`，台账中该签名 `state=done`，说明「第一次被拦、恢复后第二次放行一次」，未重复执行。
-
-工区变化：
-
-```diff
---- a/src/app.py
-+++ b/src/app.py
-@@ -1,2 +1,2 @@
- def add(a, b):
--    return a - b
-+    return a + b
-```
-
-证据（唯一一条，满足完成契约：`kind=test`、`returncode=0`、指纹等于当前工区）：
-
-```json
-{
-  "seq": 1,
-  "scope": "target",
-  "kind": "test",
-  "returncode": 0,
-  "duration": 0.5083,
-  "fingerprint": "fp:v1:b2ef38b713687ddaa0699a3547e599dc4f6945490570859742887b84b6704de9",
-  "argv": ["C:\\projet\\homework\\ch3\\guarded_coding_harness\\.venv\\Scripts\\python.exe", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_target.py"]
-}
-```
-
-测试日志（`logs/1794125903544003381611364.log`）：
-
-```text
-.                                                                        [100%]
-1 passed in 0.01s
-```
-
-Checkpoint（共 8 个，含停机与恢复边界）：
-
-```text
-checkpoints/17941258937740001ba7aaf48/
-├── step-000001-after_step.json              status=running
-├── step-000002-after_step.json              status=running
-├── step-000002-approval.json                status=waiting_approval
-├── step-000002-halt-approval_required.json  status=waiting_approval
-├── step-000003-after_step.json              status=running
-├── step-000004-after_step.json              status=running
-├── step-000005-after_step.json              status=running
-└── step-000005-run_end.json                 status=completed
-```
-
-审计时间线（22 条）：
-
-| seq | event | decision | rule | tool_call_id |
-|---|---|---|---|---|
-| 1 | `run.start` | `start` | `run` | — |
-| 2 | `gate.decision` | `allow` | `allowed` | `call_00_v2CNDfut59UX4eRyHCJ18121` |
-| 3 | `gate.batch` | `batch` | `commit` | — |
-| 4 | `gate.decision` | `require_approval` | `write_requires_approval` | `call_00_pfERiyPxtHRVORLV7gRA4000` |
-| 5 | `approval.requested` | `require_approval` | `write_requires_approval` | `call_00_pfERiyPxtHRVORLV7gRA4000` |
-| 6 | `gate.batch` | `batch` | `commit` | — |
-| 7 | `run.halt` | `approval_required` | `ApprovalRequired` | — |
-| 8 | `approval.granted` | `allow` | `approved` | `call_00_pfERiyPxtHRVORLV7gRA4000` |
-| 9 | `resume.plan` | `resume` | `可恢复` | — |
-| 10 | `run.start` | `resume` | `resume` | — |
-| 11 | `gate.decision` | `allow` | `approval_granted` | `call_00_Gf7c7j99rofX43ntyXnZ1191` |
-| 12 | `gate.batch` | `batch` | `commit` | — |
-| 13 | `write.intent` | `intent` | `write_file` | `call_00_Gf7c7j99rofX43ntyXnZ1191` |
-| 14 | `write.applied` | `allow` | `write_file` | `call_00_Gf7c7j99rofX43ntyXnZ1191` |
-| 15 | `gate.decision` | `allow` | `allowed` | `call_00_uLDa6ogeZ7EfxiZVzrUw5442` |
-| 16 | `gate.batch` | `batch` | `commit` | — |
-| 17 | `test.intent` | `intent` | `run_test` | `call_00_uLDa6ogeZ7EfxiZVzrUw5442` |
-| 18 | `test.result` | `allow` | `run_test` | `call_00_uLDa6ogeZ7EfxiZVzrUw5442` |
-| 19 | `gate.decision` | `allow` | `allowed` | `call_00_ET_k63lFXKELRnJHGY2dTP82475` |
-| 20 | `gate.batch` | `batch` | `commit` | — |
-| 21 | `final.answer` | `allow` | `final_answer` | `call_00_ET_k63lFXKELRnJHGY2dTP82475` |
-| 22 | `run.halt` | `completed` | `run_end` | — |
-
-终态关键字段：`blocked=null`、`pending={}`、`approvals["call_00_pfERiyPxtHRVORLV7gRA4000"].consumed=true`、`writes[...].state=done`、`tests[...].state=done`、`termination.unconfirmed=false`。
-
-校验结论：
-
-```python
-assert result.status == "completed"
-assert harness.checker.check() == (True, "ok")
-assert harness.audit.verify() == (True, "ok")
-assert harness.state.latest_evidence("target")["fingerprint"] == harness.sandbox.fingerprint()
-```
-
-#### 三条记录的差异与共同点
-
-| 维度 | 记录 A（离线） | 记录 B（真实模型） | 记录 C（真实模型 + 审批） |
-|---|---|---|---|
-| 脚本 | `demo_run.py` | `real_model_run.py` | `real_model_approval_run.py` |
-| 决策来源 | `ScriptedModel` 固定脚本 | `deepseek-v4-pro` 实时生成 | `deepseek-v4-pro` 实时生成 |
-| `require_write_approval` | `True` | `False` | `True` |
-| 写审批链路 | 触发 `waiting_approval`，人工批准后同签名重发 | 策略关闭审批，直接 `allow` | 触发 `waiting_approval`，脚本自动批准后同签名重发 |
-| 是否调用 `update_plan` | 是（revision=1） | 否（`plan.items=[]`） | 否（`plan.items=[]`） |
-| 停机 / 恢复轮次 | 2 | 1 | 2 |
-| 步数 / 工具调用 | 5 / 5 | 4 / 4 | 5 / 5 |
-| 审计事件数 | 23 | 15 | 22 |
-| 测试解释器 | 项目 `.venv\Scripts\python.exe` | 项目 `.venv\Scripts\python.exe` | 项目 `.venv\Scripts\python.exe` |
-| 写入 `post_sha256` | `680df8de…`（34 字节，含结尾 CRLF） | `1098a821…`（32 字节，末尾无换行） | `680df8de…`（34 字节，含结尾 CRLF） |
-| 测试耗时 | 0.5077s | 0.4571s | 0.5083s |
-
-共同点：三者的唯一交付证据都是 `kind=test`、`scope=target`、`returncode=0`，且证据指纹等于当前工区指纹；`note`/`finding`/`check` 均未参与完成判定；`final_answer` 都经过 `CompletionChecker` 才被接受。
-
-> 说明：`run-summary.md` 的「最终文件 sha256」由 `read_text()` 读回后计算，Windows 下 CRLF 被归一化为 LF；`state.json → writes[].post_sha256` 则是写盘后的原始字节哈希。记录 B：summary 为 `8f75a686…`（31 字节，LF），state 为 `1098a821…`（32 字节，磁盘原始，末尾无换行）。记录 C：summary 为 `ba1a531f…`（32 字节，LF），state 为 `680df8de…`（34 字节，含结尾 CRLF）。记录 A 的 state 同为 `680df8de…`（34 字节）。summary 与 state 的这种差异属预期，验收以 `state.json` 与实际文件 `Get-FileHash` 为准。
-
-复现命令：
+复现命令（在 `guarded_coding_harness/` 目录下执行）：
 
 ```bash
-# 记录 A
 python scripts/demo_run.py
-
-# 记录 B（需 DEEPSEEK_API_KEY，见 3.2）
 python scripts/real_model_run.py
-
-# 记录 C（需 DEEPSEEK_API_KEY，见 3.3）
 python scripts/real_model_approval_run.py
+python scripts/real_model_open_run.py
+
+# 交互式 CLI 演示（对应 artifacts/cli-demo/，完整顺序见 docs/cli-guide.md）
+# run 在审批提示处输入 q 退出审批；随后跨进程执行 approve → resume（输入 y 则当场跑完，无需后两条）
+./.venv/bin/python.exe scripts/harness_cli.py --scripted run 修复 add 函数
+./.venv/bin/python.exe scripts/harness_cli.py approve
+./.venv/bin/python.exe scripts/harness_cli.py --scripted resume
 ```
 
-两个真实模型脚本都会自动加载 `.env`（`guarded_coding_harness/.env` 优先，缺失时回退到 `ch3/.env`），且已存在的进程环境变量优先，因此无需再 `source` 或 `export`；`demo_run.py` 使用 `ScriptedModel`，不需要任何 Key。
+```powershell
+.\.venv\Scripts\python.exe scripts\demo_run.py
+.\.venv\Scripts\python.exe scripts\real_model_run.py
+.\.venv\Scripts\python.exe scripts\real_model_approval_run.py
+.\.venv\Scripts\python.exe scripts\real_model_open_run.py
 
-#### 记录 A 的审计记录（`ch3/artifacts/harness-demo/audit.jsonl`）
-
-基本信息：
-
-| 项目 | 值 |
-|---|---|
-| run_id | `17941258738370001993a4977` |
-| 记录条数 | 23，`seq` 1–23 连续 |
-| 时间跨度 | `08:17:53.839856Z` → `08:17:54.407916Z`（约 0.57s） |
-| 首条哈希（链头） | `h:fd1ee59892dc6f703fb861a4ff8129af851a784fdfcd2f049233ed23eb0eaee1` |
-| 末条哈希（链尾） | `h:fc60288644253204cc59bf03185ebfd07ac298263e067ffa1a933100d40a665b` |
-| 头锚点 | `audit.jsonl.head` → `{"seq":23,"hash":"h:fc602886…"}`，续写与 `verify()` 均以此为准 |
-| actor 分布 | human 3、harness 14、model 6 |
-| 文件形态 | append-only JSONL，无删除、无改写 |
-
-每条记录包含 `seq`、`ts`、`event`、`run_id`、`tool_call_id`、`actor`、`decision`、`rule`、`detail`、`prev_hash`、`hash`，其中：
-
-```text
-hash = "h:" + sha256(prev_hash + canonical_json(body))
+# 交互式 CLI 演示（对应 artifacts\cli-demo\，完整顺序见 docs\cli-guide.md）
+# run 在审批提示处输入 q 退出审批；随后跨进程执行 approve → resume（输入 y 则当场跑完，无需后两条）
+.\.venv\Scripts\python.exe scripts\harness_cli.py --scripted run 修复 add 函数
+.\.venv\Scripts\python.exe scripts\harness_cli.py approve
+.\.venv\Scripts\python.exe scripts\harness_cli.py --scripted resume
 ```
 
-`body` 为除 `hash` 外的全部字段，首条 `prev_hash = "genesis"`。任何字段被改动，从该条起后续哈希全部失配。
+> PowerShell 5.1 若中文输出乱码，可先执行 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`。
 
-完整事件序列：
-
-| seq | 时间 (UTC) | actor | event | decision | rule | tool_call_id | hash 前缀 |
-|---|---|---|---|---|---|---|---|
-| 1 | 08:17:53.839856 | human | `run.start` | `start` | `run` | — | `fd1ee59892dc…` |
-| 2 | 08:17:53.849373 | harness | `gate.decision` | `allow` | `allowed` | `call-001` | `5e40d5fd4260…` |
-| 3 | 08:17:53.850609 | harness | `gate.batch` | `batch` | `commit` | — | `9ca40a5f25c4…` |
-| 4 | 08:17:53.851522 | model | `plan.update` | `allow` | `update_plan` | `call-001` | `1ef4d93d94e1…` |
-| 5 | 08:17:53.855739 | harness | `gate.decision` | `require_approval` | `write_requires_approval` | `call-002` | `1e23c526cc1a…` |
-| 6 | 08:17:53.856530 | harness | `approval.requested` | `require_approval` | `write_requires_approval` | `call-002` | `1ed61ea649d2…` |
-| 7 | 08:17:53.857309 | harness | `gate.batch` | `batch` | `commit` | — | `d58653e23a75…` |
-| 8 | 08:17:53.861829 | harness | `run.halt` | `approval_required` | `ApprovalRequired` | — | `37959bfedbaf…` |
-| 9 | 08:17:53.864689 | human | `approval.granted` | `allow` | `approved` | `call-002` | `3375453deb63…` |
-| 10 | 08:17:53.871719 | harness | `resume.plan` | `resume` | `可恢复` | — | `a7f6157dc374…` |
-| 11 | 08:17:53.873667 | human | `run.start` | `resume` | `resume` | — | `d0fb23832e91…` |
-| 12 | 08:17:53.877151 | harness | `gate.decision` | `allow` | `approval_granted` | `call-003` | `ef1bad2b50c1…` |
-| 13 | 08:17:53.877965 | harness | `gate.batch` | `batch` | `commit` | — | `7ace7e34850a…` |
-| 14 | 08:17:53.879235 | model | `write.intent` | `intent` | `write_file` | `call-003` | `894a99e9fd7d…` |
-| 15 | 08:17:53.881122 | model | `write.applied` | `allow` | `write_file` | `call-003` | `3d87061c65fc…` |
-| 16 | 08:17:53.884242 | harness | `gate.decision` | `allow` | `allowed` | `call-004` | `13caa273e8e6…` |
-| 17 | 08:17:53.885163 | harness | `gate.batch` | `batch` | `commit` | — | `20c1d94ef617…` |
-| 18 | 08:17:53.886132 | model | `test.intent` | `intent` | `run_test` | `call-004` | `c58296f29264…` |
-| 19 | 08:17:54.397012 | model | `test.result` | `allow` | `run_test` | `call-004` | `344f923521c1…` |
-| 20 | 08:17:54.400419 | harness | `gate.decision` | `allow` | `allowed` | `call-005` | `4de696c83562…` |
-| 21 | 08:17:54.401321 | harness | `gate.batch` | `batch` | `commit` | — | `74201a8c185e…` |
-| 22 | 08:17:54.402145 | model | `final.answer` | `allow` | `final_answer` | `call-005` | `e06b0ac9e392…` |
-| 23 | 08:17:54.407916 | harness | `run.halt` | `completed` | `run_end` | — | `fc6028864425…` |
-
-表中哈希为 `h:` 之后的前 12 位，完整值见源文件。
-
-按 `tool_call_id` 溯源：
-
-| tool_call_id | seq | 语义 |
-|---|---|---|
-| `call-001` | 2、4 | 计划提交与落盘 |
-| `call-002` | 5、6、9 | 写入被拦 → 请求审批 → 人工批准（未执行写入） |
-| `call-003` | 12、14、15 | 凭批准票放行 → 写入意图 → 写入完成 |
-| `call-004` | 16、18、19 | 放行 → 测试意图 → 测试结果（`returncode=0`） |
-| `call-005` | 20、22 | 放行 → 提交答案（`final.answer`） |
-
-`call-002` 与 `call-003` 签名相同（`sig:fc3bd1fc…`），但审计能区分「被拦截的一次」与「凭批准票执行的一次」，不会混为一次。
-
-关键安全不变量与对应证据：
-
-| 不变量 | 审计证据 |
-|---|---|
-| 写入前必须先有门禁判定 | seq 12（`allow`）在 seq 14（`write.intent`）之前 |
-| 未审批不落盘 | seq 5–8 之间没有 `write.intent`，文件未变 |
-| 审批绑定工区指纹 | seq 6 与 seq 9 的 `fingerprint` 均为 `fp:v1:08c7d0ee…` |
-| 写入前后可对账 | seq 14 `pre=828092436119…`；seq 15 `pre=828092436119…`、`post=680df8de3e5c…` |
-| 测试结果带指纹 | seq 19 `fingerprint=fp:v1:b2ef38b7…`，与写入后工区一致 |
-| 完成前必有测试证据 | seq 19（`test.result`）在 seq 23（`run.halt/completed`）之前 |
-| 停机可恢复且留痕 | seq 8 `run.halt` → seq 10 `resume.plan` → seq 11 `run.start(rule=resume)` |
-
-本 run 未出现（说明未被触发，而非缺失）的事件：`DENY`、`duplicate_write`、`repeat_limit`、`pending_retry_limit`、`tool.invoke_denied`、`budget_exceeded`、`workspace_changed`、`unknown_result`。
-
-复核脚本：
-
-```python
-import sys
-sys.path.insert(0, r"c:\projet\homework\ch3\guarded_coding_harness\src")
-
-from audit import AuditLog
-
-log = AuditLog(r"c:\projet\homework\ch3\artifacts\harness-demo\audit.jsonl")
-print(log.verify())                    # -> (True, 'ok')
-print(len(log.records()))              # -> 23
-print(log.trace("call-002"))           # -> 3 条
-print(log.by_run("17941258738370001993a4977")[-1]["event"])   # -> run.halt
-```
-
-篡改检测：修改任意一条记录的 `decision` 后调用 `verify()`，会返回 `(False, "哈希校验失败：第 N 条")`；删除中间一条则先报 `seq 不连续`。相关用例见 `tests/test_audit.py`。
-
-原始记录样例（链头、停机与审批）：
-
-```json
-{"actor":"human","decision":"start","detail":{"fingerprint":"fp:v1:08c7d0ee9e52bf444ce0f485fa76da4730ed447280a926a0bced5aa5e12d9a6f","session":"179412587383700023f94bcf4","task":"修复 add 函数"},"event":"run.start","hash":"h:fd1ee59892dc6f703fb861a4ff8129af851a784fdfcd2f049233ed23eb0eaee1","prev_hash":"genesis","rule":"run","run_id":"17941258738370001993a4977","seq":1,"tool_call_id":null,"ts":"2026-11-08T08:17:53.839856+00:00"}
-{"actor":"harness","decision":"approval_required","detail":{"message":"写操作需要人工审批","step":2},"event":"run.halt","hash":"h:37959bfedbafcdfa7504b3db337a42cc1e54f8f3272ab7a6898c118fc6fadcba","prev_hash":"h:d58653e23a75be660f91f8d1ae603abda716477b838761b625b74566dda80bee","rule":"ApprovalRequired","run_id":"17941258738370001993a4977","seq":8,"tool_call_id":null,"ts":"2026-11-08T08:17:53.861829+00:00"}
-{"actor":"human","decision":"allow","detail":{"fingerprint":"fp:v1:08c7d0ee9e52bf444ce0f485fa76da4730ed447280a926a0bced5aa5e12d9a6f","reason":"演示审批","signature":"sig:fc3bd1fca0d7daee26a4c6707407eda12b2ae95d638dcba1eddb91dc6ae75d48","ttl_steps":3},"event":"approval.granted","hash":"h:3375453deb63190f9657dd5843c783bbcc73c4e48b3ffb800c2b053da40e5f48","prev_hash":"h:37959bfedbafcdfa7504b3db337a42cc1e54f8f3272ab7a6898c118fc6fadcba","rule":"approved","run_id":"17941258738370001993a4977","seq":9,"tool_call_id":"call-002","ts":"2026-11-08T08:17:53.864689+00:00"}
-{"actor":"harness","decision":"completed","detail":{"step":5,"stop_reason":"completed"},"event":"run.halt","hash":"h:fc60288644253204cc59bf03185ebfd07ac298263e067ffa1a933100d40a665b","prev_hash":"h:e06b0ac9e3923859e944e460b35b93d32f1bad37738f96e6fbe31e2f9f21de34","rule":"run_end","run_id":"17941258738370001993a4977","seq":23,"tool_call_id":null,"ts":"2026-11-08T08:17:54.407916+00:00"}
-```
-
-#### 记录 A 的 Checkpoint 恢复记录
-
-数据来源：`ch3/artifacts/harness-demo/checkpoints/17941258738370001993a4977/`，对应「写入被拦 → 停机 → 批准 → 恢复」这一段。
-
-快照清单（按 run 隔离，共 8 个）：
-
-```text
-checkpoints/17941258738370001993a4977/
-├── step-000001-after_step.json              正常步进
-├── step-000002-after_step.json              正常步进
-├── step-000002-halt-approval_required.json  停机点（恢复起点）
-├── step-000002-approval.json                批准票落盘（恢复依据）
-├── step-000003-after_step.json              恢复后第一步
-├── step-000004-after_step.json
-├── step-000005-after_step.json
-└── step-000005-run_end.json                 终态
-```
-
-同一 step 2 存在三个快照：步进、停机、审批是三个不同的 `boundary`，各自原子写入、互不覆盖。
-
-停机快照 `step-000002-halt-approval_required.json` 的元信息：
-
-| 字段 | 值 |
-|---|---|
-| `boundary` | `halt-approval_required` |
-| `step` | `2` |
-| `saved_at` | `2026-11-08T08:17:53.861101+00:00` |
-| `checksum` | `b83e11e0ff1c8d43ffc7bd0c4fdc552bd0575178a5e9e99dfb2e3dcc5f7eddd4` |
-
-快照中的关键状态：
-
-| 字段 | 值 | 含义 |
-|---|---|---|
-| `status` | `waiting_approval` | 停在待审批 |
-| `stop_reason` | `approval_required` | 停机原因 |
-| `fingerprint` | `fp:v1:08c7d0ee…` | 工区指纹（未变化） |
-| `blocked.signature` | `sig:fc3bd1fc…` | 阻断签名，恢复时要匹配 |
-| `blocked.reason` | `等待人工审批` | 阻断说明 |
-| `pending["call-002"].pre_sha256` | `828092436119…` | 审批绑定的文件版本 |
-| `writes` | `{}` | **写入未发生** |
-| `artifacts` | `{}` | 工区未变 |
-| `tests` | `{}` | 无未决测试 |
-| `termination.unconfirmed` | `false` | 进程退出已确认 |
-| `budget.used` | `steps 2/8`、`tool_calls 2/40`、`writes 0/3`、`test_runs 0/3`、`seconds 0/120` | 预算未耗尽 |
-| `ledger["sig:fc3bd1fc…"]` | `count=1`、`applied=false` | 只请求过一次，未执行 |
-
-审批快照 `step-000002-approval.json`（`checksum=4a088e37490f5286…`，`saved_at=08:17:53.863966`）与停机快照的唯一实质差异，是 `approvals` 由 `{}` 变为：
-
-```json
-{
-  "call-002": {
-    "actor": "human",
-    "at": "2026-11-08T08:17:53.863083+00:00",
-    "consumed": false,
-    "fingerprint": "fp:v1:08c7d0ee…",
-    "force": false,
-    "granted_step": 2,
-    "reason": "演示审批",
-    "rejected": false,
-    "signature": "sig:fc3bd1fc…",
-    "tool_call_id": "call-002",
-    "ttl_steps": 3
-  }
-}
-```
-
-`blocked`、`pending`、`writes`、`budget` 均未变化——批准票是恢复时唯一新增的信息，它把「签名 + 工区指纹 + 授权步号 + TTL」绑定在一起。
-
-恢复判定（`plan_resume(approval_snapshot, fingerprint="fp:v1:08c7d0ee…", step=2)`）按固定优先级走查（直接传 halt 快照会因 `blocked` 无有效批准返回 `refuse` / `approval_required`）：
-
-| 序 | 检查项 | 本 run 实际值 | 是否拦截 |
-|---|---|---|---|
-| 1 | `status ∈ {completed, cancelled}` | `waiting_approval` | 否 |
-| 2 | `termination.unconfirmed` | `false` | 否 |
-| 3 | 存在 `tests[].state == "intent"` | `tests = {}` | 否 |
-| 4 | `snapshot.fingerprint != 当前指纹` | 两者均为 `fp:v1:08c7d0ee…` | 否 |
-| 5 | `blocked` 是否存在有效批准 | 见下表 | 否（通过） |
-| 6 | 存在 `writes[].state ∈ {intent, uncertain}` | `writes = {}` | 否 |
-| 7 | 预算是否耗尽 | `2/8`、`2/40`、`0/3`、`0/3`、`0/120` | 否 |
-| 8 | 默认分支 | — | 返回 `resume` |
-
-第 5 步的有效性过滤（`_find_valid_approval`）：
-
-| 过滤条件 | 实际值 | 结果 |
-|---|---|---|
-| `rejected` | `false` | 保留 |
-| `consumed` | `false` | 保留 |
-| `signature == blocked.signature` | 均为 `sig:fc3bd1fc…` | 保留 |
-| `fingerprint == 当前指纹` | 均为 `fp:v1:08c7d0ee…` | 保留 |
-| `step - granted_step > ttl_steps` | `2 - 2 = 0 ≤ 3` | 保留 |
-
-最终结果：
-
-```python
-ResumePlan(action="resume", reason="可恢复", stop_reason=None,
-           writes=[], tests=[], fingerprint_changed=False)
-```
-
-与审计 seq 10 的 `resume.plan / decision=resume / rule=可恢复` 一致。TTL 语义为 `step - granted_step ≤ ttl_steps`；本 run 批准与恢复都在 step 2，`diff = 0`，余量充足。若批准后又空转 4 步才重发，`diff = 4 > 3`，票失效，恢复会被拒绝。
-
-恢复时序：
-
-| 时刻 (UTC) | 事件 | 来源 |
-|---|---|---|
-| 08:17:53.856526 | Gate 判定 `require_approval`，写入 `blocked` | 快照 `blocked.at` |
-| 08:17:53.861101 | 落盘停机快照 | 快照 `saved_at` |
-| 08:17:53.863083 | 人工 `approve("call-002")` | 快照 `approvals.call-002.at` |
-| 08:17:53.863966 | 落盘审批快照 | 快照 `saved_at` |
-| 08:17:53.864689 | 审计 seq 9 `approval.granted` | audit.jsonl |
-| 08:17:53.871719 | 审计 seq 10 `resume.plan` | audit.jsonl |
-| 08:17:53.873667 | 审计 seq 11 `run.start(rule=resume)`，`step=2` | audit.jsonl |
-| 08:17:53.877151 | 审计 seq 12 `gate.decision / allow / approval_granted`（`call-003`） | audit.jsonl |
-| 08:17:53.881122 | 审计 seq 15 `write.applied`，`post_sha256=680df8de…` | audit.jsonl |
-
-快照落盘（`08:17:53.863966`）早于审计写入（`08:17:53.864689`）：先持久化恢复依据，再写审计。
-
-恢复前后的状态变化：
-
-| 字段 | 恢复前（halt 快照） | 恢复后（`state.json` 终态） |
-|---|---|---|
-| `status` | `waiting_approval` | `completed` |
-| `stop_reason` | `approval_required` | `completed` |
-| `step` | `2` | `5` |
-| `blocked` | `{reason: 等待人工审批, signature: sig:fc3bd1fc…}` | `null` |
-| `pending` | `{call-002: …}` | `{}` |
-| `approvals["call-002"].consumed` | `false` | `true` |
-| `writes` | `{}` | `{sig:fc3bd1fc…: {state: done, post_sha256: 680df8de…}}` |
-| `tests` | `{}` | `{sig:96196e97…: {state: done, scope: target}}` |
-| `evidence` | `[]` | 1 条（`kind=test`, `returncode=0`） |
-| `budget.used.writes` | `0` | `1` |
-| `budget.used.steps` | `2.0` | `5.0` |
-| `ledger["sig:fc3bd1fc…"].count` | `1` | `2` |
-| `ledger["sig:fc3bd1fc…"].applied` | `false` | `true` |
-
-`ledger.count = 2` 记录「请求两次」，`applied = true` 记录「只执行一次」，两者共同证明「批准后必须重发，且重发只放行一次」。
-
-快照完整性：`save()` 先写 `.tmp-<ulid>` 再 `os.replace` 原子替换，并写入 `checksum = sha256(canonical_json(snapshot))`；`load()` 重算 checksum，不一致则返回 `None`，不参与恢复。`latest()` 按 `(step, mtime_ns)` 取最大：停机后（run 尚未结束时）读到的是更新的审批快照；本 run 最终完成，故最新快照为 `step-000005-run_end.json`。
-
-`plan_resume()` 只给出动作，`resume()` 按动作落地：
-
-- `refuse` → 按 `stop_reason` 置 `waiting_reconcile`（`workspace_changed`、`unknown_result`）或 `paused`（其余），保存 `*-resume-refused.json` 并抛出对应异常；`workspace_changed` 额外写回 `blocked`，保留旧指纹基线，防止二次 `resume()` 洗白。
-- `reconcile` → 未传 `decisions` 时置 `waiting_reconcile`、保存 `*-reconcile.json` 并抛 `UnknownResult`；传入 `decisions` 则先 `reconcile()`，再以更新后的状态重新 `plan_resume()`，仍未通过则再次落快照并抛错。
-- `resume` → 清 `blocked`、撤销 `pause` / `cancel` 信号、`sandbox.reset_cancel()`、把 `state.fingerprint` 刷新为当前值，写 `run.start(rule=resume)` 后以 `reset=False` 继续执行（不重建会话）。
-
-同一条 approval 快照，改动单一条件即可触发对应拒绝分支：
-
-| 改动 | `plan_resume` 返回 |
-|---|---|
-| `status` → `completed` | `refuse` / `completed`，`任务已是终态` |
-| `termination.unconfirmed = true` | `refuse` / `unknown_result`，`上次进程退出未确认` |
-| `tests` 加一条 `state="intent"` | `refuse` / `unknown_result`，`存在未销记的测试意图` |
-| 当前指纹换成别的值 | `refuse` / `workspace_changed`，`旧证据与旧审批失效` |
-| 删除批准项 | `refuse` / `approval_required`，`存在阻断标记` |
-| `blocked.stop_reason` 改为 `policy_denied` | `refuse` / `policy_denied`，`存在阻断标记`（非审批阻断不能靠批准票放行） |
-| `rejected = true` | 同上（被 rejected 过滤） |
-| `consumed = true` | 同上（已消费，不可复用） |
-| `granted_step = -2`（`diff = 4`） | 同上（TTL 过期） |
-| 批准 `fingerprint` 换成别的值 | 同上（指纹不匹配） |
-| `writes` 加一条 `state="intent"` | `reconcile` / `unknown_result`，`需人工三态对账` |
-| `budget.used.steps = 8` | `refuse` / `budget_exceeded`，`预算已耗尽` |
-
-复核脚本：
-
-```python
-import sys
-sys.path.insert(0, r"c:\projet\homework\ch3\guarded_coding_harness\src")
-
-from checkpoint import Checkpoint, plan_resume
-
-cp = Checkpoint(r"c:\projet\homework\ch3\artifacts\harness-demo\checkpoints",
-                run_id="17941258738370001993a4977")
-latest = cp.latest()
-print(latest["boundary"], latest["step"])        # -> run_end 5
-
-halt = cp.load(cp.directory / "step-000002-halt-approval_required.json")
-print(plan_resume(halt["snapshot"],
-                  fingerprint=halt["snapshot"]["fingerprint"],
-                  step=2).action)                # -> refuse（尚无批准）
-
-approval = cp.load(cp.directory / "step-000002-approval.json")
-print(plan_resume(approval["snapshot"],
-                  fingerprint=approval["snapshot"]["fingerprint"],
-                  step=2).action)                # -> resume
-```
-
-对 approval 快照把 `fingerprint` 换成其他值再调用，返回 `refuse` / `workspace_changed`。相关用例见 `tests/test_state_checkpoint.py`（恢复优先级、快照篡改、三态分类、台账释放）。
-
-这段恢复说明四件事：停机不丢状态（`pending`/`blocked`/`ledger`/`budget` 全部落盘）；批准不等于执行（`writes` 仍为空）；恢复有前置条件（终态、未确认进程、未销记测试、指纹、批准有效期、预算任一不满足都会被拦下）；快照可自证（`checksum` 使篡改或半截写入被拒绝加载）。
+原始数据保留在 `ch3/artifacts/<demo>/`：四个脚本 demo 目录还包含 `run-summary.md`；`cli-demo/` 无 `run-summary.md`，由 `state.json`、`audit.jsonl`、`audit.jsonl.head`、`checkpoints/`、`logs/` 与 `workspace/` 组成。
 
 ---
 
@@ -1189,15 +680,15 @@ print(plan_resume(approval["snapshot"],
 
 ### 6.1 测试文件与覆盖范围
 
-共 78 个用例（78 passed）。
+共 102 个用例（102 passed）。
 
 | 文件 | 用例数 | 覆盖内容 |
 |---|---|---|
-| `tests/test_gate.py` | 17 | G1 参数校验、G2 重复调用、G3 未审批写入、G4 审批后只执行一次、S1 Gate 级越界、伪造 `test` 证据、批次内同签名写入/预算预占/整批中止/repeat_limit、审批挂起不消耗 repeat_limit、pending_retry_limit、批次审计归属、全工具签名往返 |
-| `tests/test_sandbox.py` | 11 | S1 路径逃逸/敏感目标、S2 写区与前缀仿冒/链接逃逸（Windows 用 junction，免管理员）、S3 命令白名单/元字符/CWD、S4 超时与取消杀进程树、指纹排除运行时产物、遍历型读取的敏感文件与链接逃逸过滤、仅跳过根级 `artifacts` |
-| `tests/test_state_checkpoint.py` | 14 | 三态分类、快照原子往返与篡改、`plan_resume` 优先级、台账释放、`begin_session` 拒绝未决意图、`abandon_tests` 销记后恢复、按 run 隔离、新进程 resume |
+| `tests/test_gate.py` | 27 | G1 参数校验、G2 重复调用（默认策略连续上限 + 显式累计上限）、连续计数重置与批次内连续、G3 未审批写入、G4 审批后只执行一次、S1 Gate 级越界、伪造 `test` 证据、批次内同签名写入/预算预占/整批中止/累计上限、审批挂起不消耗累计上限、pending_retry_limit 批次预占、批次 DENY 不留 pending、重复批准禁止、`apply_patch` 前置唯一匹配、早退请求 tool_calls 预占、批次审计归属、全工具签名往返 |
+| `tests/test_sandbox.py` | 14 | S1 路径逃逸/敏感目标、S2 写区与前缀仿冒/链接逃逸（Windows 用 junction，免管理员）/Gate 拒绝敏感目标与链接逃逸的 `gate.decision`、`step.error` 审计断言、S3 命令白名单/元字符/CWD、S4 超时与取消杀进程树、指纹排除运行时产物、遍历型读取的敏感文件与链接逃逸过滤、仅跳过根级 `artifacts`、`search_code` 遍历裁剪/文件数上限/截止时间 |
+| `tests/test_state_checkpoint.py` | 18 | 三态分类、快照原子往返与篡改/缺失 checksum 拒绝、`plan_resume` 优先级、未决写入导致的指纹变化走对账、failed 终态拒绝恢复、恢复拒绝保持终态、台账释放、`begin_session` 拒绝未决意图、`abandon_tests` 销记后恢复、按 run 隔离、新进程 resume、连续计数随快照恢复 |
 | `tests/test_audit.py` | 5 | A1 被拒调用可追溯、A2 事件序列与哈希链、`step.error`、篡改检测、尾部截断/清空检测 |
-| `tests/test_harness_loop.py` | 22 | 端到端完成、H2 过期证据、H3 预算停机、C1–C4、S4 取消、暂停恢复、取消不可复活、纯文本容忍、批次中止不扣费、未决意图阻止新 run、`apply_patch` 产物登记、模型异常返回 `failed`、ReDoS 防护、大文件读取上限、`reject` 后恢复、状态映射一致性 |
+| `tests/test_harness_loop.py` | 29 | 端到端完成、H2 过期证据、H3 预算停机、未验收时 `output=None` 且模型文本进入 `raw_output`（含 `_pre_step` 停机路径）、C1–C4、真实写入后崩溃→`UNKNOWN_RESULT`→对账恢复、S4 取消、暂停恢复、取消不可复活、终态 pause/cancel 保护、seconds 预算跨 resume 累计、意图执行前持久化、纯文本容忍、批次中止不扣费、未决意图阻止新 run、`apply_patch` 产物登记、写入统一 LF 且 `post_sha256`/`bytes` 与磁盘一致、模型异常返回 `failed`、ReDoS 防护、大文件读取上限、`reject` 后恢复、状态映射一致性 |
 | `tests/test_completion.py` | 9 | H1/H2 完成契约：必须是最新、当前指纹、非自报证据；取消/超时/强杀一律不通过 |
 
 ### 6.2 运行命令
@@ -1263,7 +754,7 @@ python -m pytest | tee ../artifacts/pytest-q.txt
 | 差异点 | PowerShell | Git Bash |
 |---|---|---|
 | 项目内路径 | `tests\test_gate.py` | `tests/test_gate.py` |
-| 激活虚拟环境 | `.\.venv\Scripts\Activate.ps1` | `source ./.venv/Scripts/activate` |
+| 激活虚拟环境 | `.\.venv\Scripts\Activate.ps1` | `source ./.venv/bin/activate` |
 | 输出双写 | `Tee-Object -FilePath <文件>` | `tee <文件>` |
 | 用例节点语法 | `"文件::用例名"` | `"文件::用例名"`（相同） |
 | 参数 `-k` / `-v` / `-x` / `--lf` / `--tb` | 相同 | 相同 |
@@ -1289,14 +780,14 @@ tests/test_gate.py::test_g1_unknown_argument_is_denied PASSED          [  1%]
 ...
 tests/test_completion.py::test_h2_... PASSED                          [100%]
 
-============================= 78 passed in ~9s =============================
+============================= 102 passed in ~20s =============================
 ```
 
 圆点模式（用 `python -m pytest -q`，`-q` 会抵消 `addopts` 里的 `-v`）：
 
 ```text
 ...................................................................      [100%]
-78 passed in 9.73s
+102 passed in 22.25s
 ```
 
 | 符号 | 含义 |
@@ -1308,7 +799,7 @@ tests/test_completion.py::test_h2_... PASSED                          [100%]
 
 > 再追加一次 `-q`（即 `-qq`）会隐藏 `====` 装饰与 warnings 摘要，仅保留进度点和单行 `N passed`。
 
-- 链接逃逸用例 `test_s2_symlink_escape_is_rejected_when_supported` 在 Windows 上改用 junction（`_winapi.CreateJunction`，无需管理员），会实际执行而非 `skip`；当前 78 个用例全部通过。
+- 链接逃逸用例 `test_s2_symlink_escape_is_rejected_when_supported` 在 Windows 上改用 junction（`_winapi.CreateJunction`，无需管理员），会实际执行而非 `skip`，并额外断言通过 Gate 触发 `gate.decision(rule=sandbox)` 与 `step.error` 审计；当前 102 个用例全部通过。
 - 失败时先看 `-vv --tb=short` 的断言差异；涉及子进程的用例（`test_c3_resume_in_new_process_skips_completed_writes`、`test_s4_*`）失败时，检查 `conftest.child_env()` 拼出的 `PYTHONPATH` 是否包含 `src`、`../smolagents/src`、工区与 `tests`。
 - 时间敏感用例（超时/取消）偶发失败可单独重跑确认：
 
@@ -1415,7 +906,7 @@ def test_write_requires_approval_then_completes(workspace):
 1. **断言要看结果，不要只看状态**：除 `result.status` 外，同时断言文件内容、`state.latest_evidence()`、`audit.records()` 或 `checker.check()`。
 2. **写操作用 `require_write_approval=False`** 可跳过审批专注测试其他行为；要测审批链路时保持默认 `True`。
 3. **预算相关用例**显式设置 `max_steps` / `max_tool_calls` / `max_test_runs`，避免默认值掩盖问题。
-4. **重复调用**按风险分级：`repeat_limit`（写）、`repeat_limit_read`（读）、`repeat_limit_control`（控制类），另有 `pending_retry_limit` 约束审批挂起重试；`repeat_limit` 只统计终态执行尝试（ALLOW 实际执行 / DENY），构造连续同参调用时显式设置对应值。
+4. **重复调用**分两个维度：按风险分级的 run 累计上限 `repeat_limit_write`（写）、`repeat_limit_read`（读）、`repeat_limit_control`（控制类），以及连续上限 `repeat_limit_consecutive`（默认 2，第 3 次相邻同参调用在执行前拒绝，G2 用默认策略即可复现）；另有 `pending_retry_limit` 约束审批挂起重试。累计维度命中规则为 `repeat_limit_cumulative`，连续维度命中规则为 `repeat_limit_consecutive`。这些上限只统计终态执行尝试（ALLOW 实际执行 / DENY），审批挂起不计入；要单独验证累计上限时可显式设置对应字段。
 5. **需要子进程的用例**用 `conftest.child_env(workspace)` 提供环境，避免路径解析失败。
 6. **需要真实重启验证**（如 C3）参照 `test_state_checkpoint.py` 中的 `CHILD_RESUME_SCRIPT` 模式。
 
@@ -1430,17 +921,25 @@ guarded_coding_harness/
 ├── README.md                       # 本文件
 ├── pyproject.toml                  # 打包、依赖与 pytest 配置
 ├── scripts/
+│   ├── _shared.py                  # 脚本共享辅助（.env 加载、驱动循环、工作区准备、摘要分段）
 │   ├── demo_run.py                 # 离线演示：审批 → resume → completed
 │   ├── real_model_run.py           # 真实模型演示（DeepSeek）
-│   └── real_model_approval_run.py  # 真实模型 + 完整审批链路（自动加载 .env）
+│   ├── real_model_approval_run.py  # 真实模型 + 完整审批链路（自动加载 .env）
+│   ├── real_model_open_run.py      # 真实模型 + 开放式任务（只给目标，记录自主轨迹）
+│   └── harness_cli.py              # 交互式 CLI：子命令模式 + REPL（见 docs/cli-guide.md）
 ├── src/
 │   ├── contracts.py                # 枚举、异常、数据类、纯函数
+│   ├── policy.py                   # HarnessPolicy、HarnessResult 与默认配置
+│   ├── runtime.py                  # ToolRuntime：工具分发、意图与证据登记
+│   ├── tools.py                    # 10 个工具定义、ToolSpec 与前置检查
+│   ├── completion.py               # CompletionChecker 完成契约
+│   ├── agent.py                    # GuardedToolCallingAgent 与纯文本容忍
 │   ├── gate.py                     # 参数/权限/风险/审批/重复/预算判定
 │   ├── sandbox.py                  # 路径与命令约束、超时、进程树清理
 │   ├── state_store.py              # 状态、预算、台账、三态写入与证据
 │   ├── checkpoint.py               # 原子快照与恢复计划
 │   ├── audit.py                    # append-only 哈希链审计
-│   └── harness.py                  # 装配层与 GuardedToolCallingAgent
+│   └── harness.py                  # GuardedHarness 装配层与对外 API
 └── tests/
     ├── conftest.py                 # 共享 fixture 与 ScriptedModel
     ├── test_gate.py                # G1–G4、S1、批次审计归属、重复上限、全工具签名往返
@@ -1468,6 +967,7 @@ artifacts/.harness/
 
 - **入口边界**：`ToolRuntime.invoke` 是唯一受支持的工具执行入口；私有 `_do_*` 方法不属于受支持入口。同进程代码若直接调用私有方法，仍可绕过 `invoke`，这类场景已超出当前威胁模型。
 - **审计归属**：同一批次内参数完全相同的重复调用共享一个签名，审计只能稳定归属到该签名的调用集合；需要逐调用严格区分时，可把 `_calls` 升级为按签名队列（当前 `max_tool_threads=1`，工具按顺序执行）。
-- **计数口径**：`repeat_limit` / `pending_count` 按 run 累计，不是滑动窗口；`pending_count` 在写入成功或 reconcile-release 后不会自动复位。
-- **旧状态迁移**：旧台账缺少 `attempts` / `pending_count` 时按 0 读取；长期复用旧 `state.json` 时建议先归一化。
+- **计数口径**：`repeat_limit_write` / `repeat_limit_read` / `repeat_limit_control` / `pending_count` 按 run 累计，不是滑动窗口；`pending_count` 在写入成功或 reconcile-release 后不会自动复位。`repeat_limit_consecutive` 只统计相邻调用，审批挂起与整批中止时未执行的 ALLOW 均不计入。
+- **旧状态迁移**：旧台账缺少 `attempts` / `pending_count` 时按 0 读取，旧快照缺少 `consecutive` 时按空序列处理；当前 `ch3/artifacts` 下记录 A–D 为历史版本生成，`cli-demo` 已由当前代码重新生成（含 `write-intent` / `test-intent` 快照），五套记录的 schema 均与当前兼容（不含旧 schema 字段缺失，无需迁移）。只有在复用更早的历史 `state.json` 时才需要先归一化。
+- **行尾口径**：`_atomic_write` 统一以 LF 写入（`newline="\n"`），Harness 写出的源码/产物不再随平台变成 CRLF；`post_sha256`、`workspace_fingerprint`、`run-summary.md` 的最终文件 sha256 与磁盘字节同口径。副作用是修改一个原本为 CRLF 的旧文件时，整个文件会被归一为 LF。`ch3/.gitattributes` 对 `artifacts/**` 标记 `-text`，避免 Git 检入/检出时转换行尾再次造成哈希不一致。
 - **停机原因**：`PolicyDenied` 若发生在 smolagents 工具执行内部，可能被包装为 `AgentToolExecutionError`；工具不会执行，但 `stop_reason` 可能不是 `policy_denied`。

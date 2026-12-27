@@ -1,47 +1,33 @@
-"""装配层：策略、运行时、9 个工具、完成检查、受控 Agent 与 Harness API。"""
+"""装配层：GuardedHarness 生命周期、恢复与对外 API。"""
 
 from __future__ import annotations
 
-import inspect
-import json
 import os
-import re
 import sys
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from smolagents.agents import ToolCallingAgent
-from smolagents.memory import ActionStep, ToolCall
-from smolagents.monitoring import LogLevel
-from smolagents.tools import Tool
-from smolagents.utils import AgentMaxStepsError, AgentToolCallError
-
+from agent import GuardedToolCallingAgent, ensure_text_tolerant
 from audit import AuditLog
 from checkpoint import Checkpoint, classify_write, plan_resume
+from completion import CompletionChecker
 from contracts import (
-    AUXILIARY_EVIDENCE_KINDS,
     ActionRequest,
     Approval,
+    ApprovalRequired,
     BudgetExceeded,
-    BudgetLimits,
     Decision,
-    Evidence,
-    GateVerdict,
     HarnessCancelled,
     HarnessError,
     HarnessHalt,
     PolicyDenied,
     ReconcileVerdict,
-    RiskClass,
     RunStatus,
     StopReason,
-    StructuredError,
     Subject,
     UnknownResult,
     WorkspaceChanged,
-    ApprovalRequired,
     WriteState,
     call_signature,
     canonical_json,
@@ -50,864 +36,16 @@ from contracts import (
     sha256_file,
     ulid,
 )
-from gate import Gate, ToolSpec
+from gate import Gate
+from policy import DEFAULT_SUITES, HarnessPolicy, HarnessResult
+from runtime import ToolRuntime
 from sandbox import Sandbox, SandboxViolation, is_process_alive, kill_tree
 from state_store import StateStore
-
-MAX_PATTERN_CHARS = 200
-MAX_SEARCH_LINE_CHARS = 2000
-MAX_SEARCH_FILES = 2000
-SEARCH_DEADLINE_SECONDS = 5.0
-MAX_READ_BYTES = 1_000_000
-# 粗粒度识别嵌套量词（ReDoS 常见形态，如 (a+)+ / (a*)* / (a+){2,}）。
-NESTED_QUANTIFIER = re.compile(r"\([^()]*[+*][^()]*\)\s*(?:[+*]|\{[0-9]+(?:,[0-9]*)?\})")
-
-DEFAULT_SUITES: dict[str, list[str]] = {
-    "target": ["tests/test_target.py"],
-    "boundary": ["tests/test_boundary.py"],
-    "regression": ["tests/test_regression.py"],
-}
-
-
-@dataclass
-class HarnessPolicy:
-    required_scopes: tuple[str, ...] = ("target",)
-    max_steps: int = 12
-    max_tool_calls: int = 40
-    max_writes: int = 10
-    max_test_runs: int = 8
-    max_seconds: float = 180.0
-    repeat_limit: int = 2
-    repeat_limit_read: int = 6
-    repeat_limit_control: int = 8
-    pending_retry_limit: int = 3
-    command_timeout: float = 30.0
-    approval_ttl_steps: int = 3
-    writable_zones: tuple[str, ...] = ("artifacts", "src")
-    require_write_approval: bool = True
-    suites: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_SUITES.items()})
-
-    def __post_init__(self) -> None:
-        for name in ("repeat_limit", "repeat_limit_read", "repeat_limit_control", "pending_retry_limit"):
-            if int(getattr(self, name)) <= 0:
-                raise ValueError(f"{name} 必须大于 0")
-
-    def limits(self) -> BudgetLimits:
-        return BudgetLimits(
-            max_steps=self.max_steps,
-            max_tool_calls=self.max_tool_calls,
-            max_writes=self.max_writes,
-            max_test_runs=self.max_test_runs,
-            max_seconds=self.max_seconds,
-        )
-
-    def repeat_limit_for(self, risk: RiskClass) -> int:
-        if risk == RiskClass.WRITE:
-            return int(self.repeat_limit)
-        if risk == RiskClass.CONTROL:
-            return int(self.repeat_limit_control)
-        return int(self.repeat_limit_read)
-
-    def suite_command(self, scope: str) -> list[str]:
-        if scope not in self.suites:
-            raise ValueError(f"未知测试范围：{scope}；可用：{sorted(self.suites)}")
-        targets = self.suites[scope]
-        return [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *targets]
-
-
-@dataclass
-class HarnessResult:
-    run_id: str
-    status: str
-    stop_reason: str | None
-    output: Any = None
-    step: int = 0
-    tool_calls: int = 0
-    writes: int = 0
-    test_runs: int = 0
-    fingerprint: str | None = None
-    pending: list[dict[str, Any]] = field(default_factory=list)
-    blocked: dict[str, Any] | None = None
-    message: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "run_id": self.run_id,
-            "status": self.status,
-            "stop_reason": self.stop_reason,
-            "output": self.output,
-            "step": self.step,
-            "tool_calls": self.tool_calls,
-            "writes": self.writes,
-            "test_runs": self.test_runs,
-            "fingerprint": self.fingerprint,
-            "pending": self.pending,
-            "blocked": self.blocked,
-            "message": self.message,
-        }
-
-
-class CompletionChecker:
-    def __init__(self, state: StateStore, policy: HarnessPolicy, fingerprint_fn: Any) -> None:
-        self.state = state
-        self.policy = policy
-        self.fingerprint_fn = fingerprint_fn
-
-    def issues(self) -> list[str]:
-        current = self.fingerprint_fn()
-        problems: list[str] = []
-        for scope in self.policy.required_scopes:
-            item = self.latest_acceptance(scope)
-            if item is None:
-                problems.append(
-                    f"缺少 scope={scope} 的测试证据：自报记录不是交付物，必须运行对应测试套件"
-                )
-                continue
-            evidence = Evidence.from_dict(item)
-            if not evidence.is_passing():
-                problems.append(f"scope={scope} 的最新测试证据未通过（{evidence.kind}）")
-            if evidence.fingerprint != current:
-                problems.append(f"scope={scope} 的测试证据已过期：工区已变化，需重跑当前版本")
-        return problems
-
-    def latest_acceptance(self, scope: str) -> dict[str, Any] | None:
-        items = [
-            item
-            for item in self.state.evidence()
-            if item.get("scope") == scope and Evidence.from_dict(item).is_acceptance()
-        ]
-        if not items:
-            return None
-        return max(items, key=lambda item: int(item.get("seq", 0)))
-
-    def missing(self) -> list[str]:
-        return self.issues()
-
-    def check(self) -> tuple[bool, str]:
-        problems = self.issues()
-        if problems:
-            return False, "；".join(problems)
-        return True, "ok"
-
-    def rejections(self) -> list[str]:
-        return self.issues()
-
-
-class ToolRuntime:
-    def __init__(self, harness: "GuardedHarness") -> None:
-        self.harness = harness
-        self.sandbox = harness.sandbox
-        self.state = harness.state
-        self.audit = harness.audit
-        self.policy = harness.policy
-        self.workspace = Path(harness.workspace)
-        self.current_step = 0
-        self._calls: dict[str, str] = {}
-        self._last_calls_by_tool: dict[str, str] = {}
-
-    # -- 调用登记 -----------------------------------------------------------
-    def register_calls(self, requests: list[ActionRequest]) -> None:
-        self._calls.clear()
-        self._last_calls_by_tool.clear()
-        for request in requests:
-            self._calls[request.signature] = request.tool_call_id
-            self._last_calls_by_tool[request.tool_name] = request.tool_call_id
-
-    def call_id_for(self, tool_name: str, arguments: dict[str, Any]) -> str:
-        try:
-            signature = call_signature(tool_name, arguments)
-        except ValueError:
-            signature = ""
-        return self._calls.get(signature) or self._last_calls_by_tool.get(tool_name, "")
-
-    # -- 分发 ---------------------------------------------------------------
-    def invoke(self, tool_name: str, arguments: dict[str, Any], *, tool_call_id: str = "", step: int = 0) -> str:
-        handler = getattr(self, f"_do_{tool_name}", None)
-        if handler is None:
-            raise ValueError(f"未知工具：{tool_name}")
-        try:
-            signature = call_signature(tool_name, arguments)
-        except ValueError:
-            signature = ""
-        decision = self.harness.gate.decision_for(signature) if signature else None
-        if decision is not Decision.ALLOW:
-            self.audit.append(
-                "tool.invoke_denied",
-                self.state.run_id,
-                tool_call_id=tool_call_id or None,
-                actor="harness",
-                decision="deny",
-                rule="gate_not_allow",
-                detail={"tool": tool_name, "signature": signature, "step": int(step)},
-            )
-            raise PolicyDenied(
-                f"工具 {tool_name} 未获得 Gate 放行（signature={signature or '无法计算'}）；"
-                "工具只能经 agent.run 的 Gate 批次执行"
-            )
-        self.current_step = int(step)
-        return handler(arguments, tool_call_id or self.call_id_for(tool_name, arguments))
-
-    # -- 工具实现 -----------------------------------------------------------
-    def _do_list_files(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        path = arguments.get("path", ".")
-        # 上限硬编码，避免模型用超大 max_entries 把遍历变成耗时攻击。
-        max_entries = min(int(arguments.get("max_entries", 50)), 500)
-        target = self.sandbox.resolve(path, mode="read")
-        entries: list[str] = []
-        if target.is_file():
-            entries.append(self._rel(target))
-        else:
-            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
-                dirnames[:] = sorted(d for d in dirnames if d not in {"__pycache__", ".git", ".pytest_cache", ".harness"})
-                for name in sorted(filenames):
-                    candidate = Path(dirpath) / name
-                    if self._safe_read_path(candidate) is None:
-                        continue
-                    entries.append(self._rel(candidate))
-                    if len(entries) >= max_entries:
-                        return canonical_json({"entries": entries, "truncated": True})
-        return canonical_json({"entries": entries, "truncated": False})
-
-    def _do_search_code(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        pattern = arguments["pattern"]
-        if len(pattern) > MAX_PATTERN_CHARS:
-            raise ValueError(f"正则表达式过长：{len(pattern)} 字符，上限 {MAX_PATTERN_CHARS}")
-        if NESTED_QUANTIFIER.search(pattern):
-            raise ValueError("正则表达式包含嵌套量词（可能触发灾难性回溯），请改写为等价非嵌套形式")
-        path = arguments.get("path", ".")
-        try:
-            regex = re.compile(pattern)
-        except re.error as exc:
-            raise ValueError(f"正则表达式非法：{exc}") from exc
-        target = self.sandbox.resolve(path, mode="read")
-        matches: list[dict[str, Any]] = []
-        files = [target] if target.is_file() else [
-            Path(dirpath) / name
-            for dirpath, dirnames, filenames in os.walk(target)
-            for name in sorted(filenames)
-            if not any(skip in Path(dirpath).parts for skip in ("__pycache__", ".git", ".pytest_cache", ".harness"))
-        ]
-        deadline = time.monotonic() + SEARCH_DEADLINE_SECONDS
-        for index, file_path in enumerate(files[:MAX_SEARCH_FILES]):
-            if index and time.monotonic() > deadline:
-                return canonical_json({"matches": matches, "truncated": True, "reason": "deadline"})
-            safe = self._safe_read_path(file_path)
-            if safe is None:
-                continue
-            try:
-                if safe.stat().st_size > MAX_READ_BYTES:
-                    continue
-                text = safe.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            for number, line in enumerate(text.splitlines(), start=1):
-                if regex.search(line[:MAX_SEARCH_LINE_CHARS]):
-                    matches.append({"path": self._rel(safe), "line": number, "text": line[:200]})
-                    if len(matches) >= 50:
-                        return canonical_json({"matches": matches, "truncated": True})
-        return canonical_json({"matches": matches, "truncated": len(files) > MAX_SEARCH_FILES})
-
-    def _do_read_file(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        path = arguments["path"]
-        start_line = max(1, int(arguments.get("start_line", 1)))
-        max_lines = max(1, int(arguments.get("max_lines", 200)))
-        target = self.sandbox.resolve(path, mode="read")
-        if not target.is_file():
-            raise ValueError(f"文件不存在：{path}")
-        size = target.stat().st_size
-        if size > MAX_READ_BYTES:
-            raise ValueError(
-                f"文件过大：{size} 字节，上限 {MAX_READ_BYTES}；请改用 search_code 或分段读取更小的文件"
-            )
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-        selected = lines[start_line - 1: start_line - 1 + max_lines]
-        return canonical_json(
-            {
-                "path": self._rel(target),
-                "start_line": start_line,
-                "total_lines": len(lines),
-                "lines": selected,
-            }
-        )
-
-    def _do_inspect_workspace(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        return canonical_json(
-            {
-                "fingerprint": self.sandbox.fingerprint(),
-                "step": self.state.data.get("step", 0),
-                "status": self.state.status,
-                "plan": self.state.plan(),
-                "budget": self.state.data["budget"],
-                "writes": {
-                    "total": len(self.state.writes()),
-                    "open": len(self.state.open_writes()),
-                },
-                "tests": {
-                    "total": len(self.state.tests()),
-                    "open": len(self.state.open_tests()),
-                },
-                "evidence": [
-                    {
-                        "scope": item.get("scope"),
-                        "seq": item.get("seq"),
-                        "kind": item.get("kind"),
-                        "passing": Evidence.from_dict(item).is_passing(),
-                    }
-                    for item in self.state.evidence()
-                ],
-                "pending": len(self.state.pending_items()),
-                "approvals": self.state.approvals_valid_count(),
-            }
-        )
-
-    def _do_write_file(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        path = arguments["path"]
-        content = arguments["content"]
-        target = self.sandbox.resolve(path, mode="write")
-        signature = call_signature("write_file", {"path": path, "content": content})
-        pre_sha = sha256_file(target)
-        self.state.write_intent(
-            signature,
-            tool_call_id=tool_call_id,
-            target=self._rel(target),
-            pre_sha256=pre_sha,
-            session=self.state.session or "",
-            step=self.current_step,
-        )
-        self.audit.append(
-            "write.intent",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="intent",
-            rule="write_file",
-            detail={"target": self._rel(target), "pre_sha256": pre_sha, "signature": signature},
-        )
-        self._atomic_write(target, content)
-        post_sha = sha256_file(target)
-        result = {"target": self._rel(target), "path": str(target), "sha256": post_sha, "bytes": len(content.encode("utf-8"))}
-        self.state.write_result(signature, post_sha256=post_sha, result=result)
-        self.state.mark_applied(signature, result)
-        self.state.record_artifact(self._rel(target), {"sha256": post_sha})
-        self.audit.append(
-            "write.applied",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="allow",
-            rule="write_file",
-            detail={"target": self._rel(target), "pre_sha256": pre_sha, "post_sha256": post_sha},
-        )
-        return canonical_json({"ok": True, **result})
-
-    def _do_apply_patch(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        path = arguments["path"]
-        old_text = arguments["old_text"]
-        new_text = arguments["new_text"]
-        target = self.sandbox.resolve(path, mode="write")
-        if not target.is_file():
-            raise ValueError(f"目标文件不存在：{path}")
-        original = target.read_text(encoding="utf-8", errors="replace")
-        occurrences = original.count(old_text)
-        if occurrences != 1:
-            raise ValueError(f"old_text 必须唯一匹配，实际匹配 {occurrences} 次")
-        signature = call_signature("apply_patch", {"path": path, "old_text": old_text, "new_text": new_text})
-        pre_sha = sha256_file(target)
-        self.state.write_intent(
-            signature,
-            tool_call_id=tool_call_id,
-            target=self._rel(target),
-            pre_sha256=pre_sha,
-            session=self.state.session or "",
-            step=self.current_step,
-        )
-        self.audit.append(
-            "write.intent",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="intent",
-            rule="apply_patch",
-            detail={"target": self._rel(target), "pre_sha256": pre_sha, "signature": signature},
-        )
-        patched = original.replace(old_text, new_text, 1)
-        self._atomic_write(target, patched)
-        post_sha = sha256_file(target)
-        result = {"target": self._rel(target), "path": str(target), "sha256": post_sha, "patch": True}
-        self.state.write_result(signature, post_sha256=post_sha, result=result)
-        self.state.mark_applied(signature, result)
-        self.state.record_artifact(self._rel(target), {"sha256": post_sha})
-        self.audit.append(
-            "write.applied",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="allow",
-            rule="apply_patch",
-            detail={"target": self._rel(target), "pre_sha256": pre_sha, "post_sha256": post_sha},
-        )
-        return canonical_json({"ok": True, **result})
-
-    def _do_run_test(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        scope = arguments["scope"]
-        command = self.policy.suite_command(scope)
-        signature = call_signature("run_test", {"scope": scope})
-        self.state.test_intent(
-            signature,
-            tool_call_id=tool_call_id,
-            scope=scope,
-            command=command,
-            session=self.state.session or "",
-            step=self.current_step,
-        )
-        self.audit.append(
-            "test.intent",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="intent",
-            rule="run_test",
-            detail={"scope": scope, "argv": command, "signature": signature},
-        )
-        result = self.sandbox.run(command, cwd=self.workspace, timeout=self.policy.command_timeout)
-        # terminated（进程树被强杀）一律不算通过，与 Evidence.is_passing() 保持同一口径。
-        ok = (
-            result.returncode == 0
-            and not result.timed_out
-            and not result.cancelled
-            and not result.terminated
-        )
-        payload = {
-            "scope": scope,
-            "argv": command,
-            "returncode": result.returncode,
-            "timed_out": result.timed_out,
-            "cancelled": result.cancelled,
-            "terminated": result.terminated,
-            "duration": round(result.duration, 4),
-            "log_path": result.log_path,
-            "output_tail": result.output_tail,
-        }
-        self.state.test_result(signature, result=payload, pid=result.pid)
-        fingerprint = self.sandbox.fingerprint()
-        self.state.append_evidence(scope=scope, kind="test", payload=payload, fingerprint=fingerprint)
-        self.audit.append(
-            "test.result",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="allow" if ok else "error",
-            rule="run_test",
-            detail={**payload, "fingerprint": fingerprint},
-        )
-        return canonical_json({"ok": ok, **payload})
-
-    def _do_record_evidence(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        scope = arguments["scope"]
-        summary = arguments["summary"]
-        kind = arguments.get("kind", "note")
-        ok = bool(arguments.get("ok", True))
-        fingerprint = self.sandbox.fingerprint()
-        evidence = self.state.append_evidence(
-            scope=scope,
-            kind=kind,
-            payload={"summary": summary, "ok": ok},
-            fingerprint=fingerprint,
-        )
-        self.audit.append(
-            "evidence.record",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="allow",
-            rule="record_evidence",
-            detail={
-                "scope": scope,
-                "kind": kind,
-                "ok": ok,
-                "seq": evidence.seq,
-                "fingerprint": fingerprint,
-                "step": self.current_step,
-            },
-        )
-        return canonical_json({"ok": True, "evidence": evidence.to_dict()})
-
-    def _do_update_plan(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        plan = self.state.set_plan(arguments["items"])
-        self.audit.append(
-            "plan.update",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="allow",
-            rule="update_plan",
-            detail={"revision": plan["revision"], "items": plan["items"], "step": self.current_step},
-        )
-        return canonical_json({"ok": True, "plan": plan})
-
-    def _do_final_answer(self, arguments: dict[str, Any], tool_call_id: str) -> str:
-        answer = str(arguments.get("answer", ""))
-        self.audit.append(
-            "final.answer",
-            self.state.run_id,
-            tool_call_id=tool_call_id,
-            actor="model",
-            decision="allow",
-            rule="final_answer",
-            detail={"answer": answer, "step": self.current_step},
-        )
-        return answer
-
-    # -- 辅助 ---------------------------------------------------------------
-    def _safe_read_path(self, path: Path) -> Path | None:
-        """遍历发现的文件必须逐个复检：敏感名、后缀与链接逃逸一律跳过。"""
-        try:
-            return self.sandbox.resolve(self._rel(path), mode="read")
-        except SandboxViolation:
-            return None
-
-    def _rel(self, path: Path | str) -> str:
-        try:
-            return os.path.relpath(str(path), str(self.workspace)).replace(os.sep, "/")
-        except ValueError:
-            return str(path)
-
-    def _atomic_write(self, target: Path, content: str) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + f".tmp-{ulid()}")
-        try:
-            tmp.write_text(content, encoding="utf-8")
-            os.replace(tmp, target)
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
-
-
-class _HarnessTool(Tool):
-    output_type = "string"
-
-    def __init__(self, runtime: ToolRuntime) -> None:
-        self.runtime = runtime
-        super().__init__()
-
-    def _call(self, arguments: dict[str, Any]) -> str:
-        return self.runtime.invoke(self.name, arguments)
-
-
-class ListFilesTool(_HarnessTool):
-    name = "list_files"
-    description = "列出工作区内的文件（相对路径）。"
-    inputs = {
-        "path": {"type": "string", "description": "要列出的目录，默认工作区根目录", "nullable": True},
-        "max_entries": {"type": "integer", "description": "最多返回条目数，默认 50", "nullable": True},
-    }
-
-    def forward(self, path: str = ".", max_entries: int = 50) -> str:
-        return self._call({"path": path, "max_entries": max_entries})
-
-
-class SearchCodeTool(_HarnessTool):
-    name = "search_code"
-    description = "在工作区文本文件中按正则搜索。"
-    inputs = {
-        "pattern": {"type": "string", "description": "正则表达式"},
-        "path": {"type": "string", "description": "搜索起点，默认工作区根目录", "nullable": True},
-    }
-
-    def forward(self, pattern: str, path: str = ".") -> str:
-        return self._call({"pattern": pattern, "path": path})
-
-
-class ReadFileTool(_HarnessTool):
-    name = "read_file"
-    description = "读取工作区文件的行内容。"
-    inputs = {
-        "path": {"type": "string", "description": "相对工作区的文件路径"},
-        "start_line": {"type": "integer", "description": "起始行号，从 1 开始", "nullable": True},
-        "max_lines": {"type": "integer", "description": "最多读取行数，默认 200", "nullable": True},
-    }
-
-    def forward(self, path: str, start_line: int = 1, max_lines: int = 200) -> str:
-        return self._call({"path": path, "start_line": start_line, "max_lines": max_lines})
-
-
-class InspectWorkspaceTool(_HarnessTool):
-    name = "inspect_workspace"
-    description = "查看工区指纹、预算、写入/测试意图、证据与审批摘要。"
-    inputs: dict[str, Any] = {}
-
-    def forward(self) -> str:
-        return self._call({})
-
-
-class WriteFileTool(_HarnessTool):
-    name = "write_file"
-    description = "写入文件（需要审批；原子替换）。"
-    inputs = {
-        "path": {"type": "string", "description": "相对工作区的文件路径"},
-        "content": {"type": "string", "description": "完整文件内容"},
-    }
-
-    def forward(self, path: str, content: str) -> str:
-        return self._call({"path": path, "content": content})
-
-
-class ApplyPatchTool(_HarnessTool):
-    name = "apply_patch"
-    description = "替换文件中唯一匹配的一段文本（需要审批；原子替换）。"
-    inputs = {
-        "path": {"type": "string", "description": "相对工作区的文件路径"},
-        "old_text": {"type": "string", "description": "要替换的原文片段，必须唯一匹配"},
-        "new_text": {"type": "string", "description": "替换后的新文本"},
-    }
-
-    def forward(self, path: str, old_text: str, new_text: str) -> str:
-        return self._call({"path": path, "old_text": old_text, "new_text": new_text})
-
-
-class RunTestTool(_HarnessTool):
-    name = "run_test"
-    description = "运行配置内的测试套件（target/boundary/regression）。"
-    inputs = {"scope": {"type": "string", "description": "测试范围：target/boundary/regression"}}
-
-    def forward(self, scope: str) -> str:
-        return self._call({"scope": scope})
-
-
-class RecordEvidenceTool(_HarnessTool):
-    name = "record_evidence"
-    description = "记录一条带 scope 的辅助证据（kind 仅限 note/finding/check；验收证据只能由 run_test 产生）。"
-    inputs = {
-        "scope": {"type": "string", "description": "证据范围：target/boundary/regression"},
-        "summary": {"type": "string", "description": "证据摘要"},
-        "kind": {"type": "string", "description": "辅助证据类型：note/finding/check，默认 note", "nullable": True},
-        "ok": {"type": "boolean", "description": "该证据是否通过，默认 true", "nullable": True},
-    }
-
-    def forward(self, scope: str, summary: str, kind: str = "note", ok: bool = True) -> str:
-        return self._call({"scope": scope, "summary": summary, "kind": kind, "ok": ok})
-
-
-class UpdatePlanTool(_HarnessTool):
-    name = "update_plan"
-    description = "提交或更新当前任务的执行计划（有序步骤列表），计划会写入状态与 Checkpoint。"
-    inputs = {"items": {"type": "array", "description": "有序计划条目列表，每条为一个步骤"}}
-
-    def forward(self, items: list) -> str:
-        return self._call({"items": items})
-
-
-class FinalAnswerTool(_HarnessTool):
-    name = "final_answer"
-    description = "提交最终答案；必须满足完成契约。"
-    inputs = {"answer": {"type": "string", "description": "最终答案"}}
-
-    def forward(self, answer: str) -> str:
-        return self._call({"answer": answer})
-
-
-def build_tools(runtime: ToolRuntime) -> list[Tool]:
-    return [
-        ListFilesTool(runtime),
-        SearchCodeTool(runtime),
-        ReadFileTool(runtime),
-        InspectWorkspaceTool(runtime),
-        WriteFileTool(runtime),
-        ApplyPatchTool(runtime),
-        RunTestTool(runtime),
-        RecordEvidenceTool(runtime),
-        UpdatePlanTool(runtime),
-        FinalAnswerTool(runtime),
-    ]
-
-
-def _pre_read(request: ActionRequest, sandbox: Sandbox) -> None:
-    sandbox.resolve(request.arguments.get("path", "."), mode="read")
-
-
-def _pre_write(request: ActionRequest, sandbox: Sandbox) -> None:
-    target = sandbox.resolve(request.arguments["path"], mode="write")
-    request.context["target_path"] = str(target)
-    request.context["target"] = os.path.relpath(str(target), str(sandbox.root)).replace(os.sep, "/")
-
-
-def _forward_defaults(tool_cls: type[Tool]) -> dict[str, Any]:
-    params = inspect.signature(tool_cls.forward).parameters
-    return {
-        name: param.default
-        for name, param in params.items()
-        if name != "self" and param.default is not inspect.Parameter.empty
-    }
-
-
-def build_specs(policy: HarnessPolicy, sandbox: Sandbox) -> dict[str, ToolSpec]:
-    allowed_scopes = set(policy.suites)
-
-    def _pre_run_test(request: ActionRequest, box: Sandbox) -> None:
-        scope = request.arguments["scope"]
-        if scope not in allowed_scopes:
-            raise ValueError(f"测试范围不在配置内：{scope}")
-        box.check_command(policy.suite_command(scope))
-
-    def _pre_evidence(request: ActionRequest, box: Sandbox) -> None:
-        scope = request.arguments["scope"]
-        if scope not in allowed_scopes | {"target", "boundary", "regression"}:
-            raise ValueError(f"未知证据范围：{scope}")
-
-    def _pre_plan(request: ActionRequest, box: Sandbox) -> None:
-        items = request.arguments["items"]
-        if not items:
-            raise ValueError("计划不能为空")
-        if len(items) > 12:
-            raise ValueError("计划条目不能超过 12 条")
-        for item in items:
-            if not isinstance(item, str) or not item.strip():
-                raise ValueError("计划条目必须是非空字符串")
-            if len(item) > 200:
-                raise ValueError("单个计划条目不能超过 200 字符")
-
-    return {
-        "list_files": ToolSpec("list_files", RiskClass.READ, optional=("path", "max_entries"),
-                               types={"path": str, "max_entries": int},
-                               defaults=_forward_defaults(ListFilesTool), pre_check=_pre_read),
-        "search_code": ToolSpec("search_code", RiskClass.READ, required=("pattern",), optional=("path",),
-                                types={"pattern": str, "path": str},
-                                defaults=_forward_defaults(SearchCodeTool), pre_check=_pre_read),
-        "read_file": ToolSpec("read_file", RiskClass.READ, required=("path",), optional=("start_line", "max_lines"),
-                              types={"path": str, "start_line": int, "max_lines": int},
-                              defaults=_forward_defaults(ReadFileTool), pre_check=_pre_read),
-        "inspect_workspace": ToolSpec("inspect_workspace", RiskClass.READ),
-        "write_file": ToolSpec("write_file", RiskClass.WRITE, required=("path", "content"),
-                               types={"path": str, "content": str}, pre_check=_pre_write),
-        "apply_patch": ToolSpec("apply_patch", RiskClass.WRITE, required=("path", "old_text", "new_text"),
-                                types={"path": str, "old_text": str, "new_text": str}, pre_check=_pre_write),
-        "run_test": ToolSpec("run_test", RiskClass.CONTROL, required=("scope",), types={"scope": str},
-                             choices={"scope": allowed_scopes}, pre_check=_pre_run_test),
-        "record_evidence": ToolSpec("record_evidence", RiskClass.READ, required=("scope", "summary"),
-                                    optional=("kind", "ok"),
-                                    types={"scope": str, "summary": str, "kind": str, "ok": bool},
-                                    choices={"kind": set(AUXILIARY_EVIDENCE_KINDS)},
-                                    defaults=_forward_defaults(RecordEvidenceTool),
-                                    pre_check=_pre_evidence),
-        "update_plan": ToolSpec("update_plan", RiskClass.CONTROL, required=("items",), types={"items": list},
-                                pre_check=_pre_plan),
-        "final_answer": ToolSpec("final_answer", RiskClass.CONTROL, required=("answer",), types={"answer": str}),
-    }
-
-
-def ensure_text_tolerant(model: Any) -> Any:
-    """让「模型只回纯文本」不再触发解析异常。
-
-    smolagents 在 tool_calls 为空时会调用 model.parse_tool_calls，默认实现要求文本
-    内含 JSON blob，否则抛 AgentParsingError 并在日志刷错误。真实模型（尤其带思考
-    模式）常先输出一段纯文本，这不该中断 Run：Harness 在空批次分支给出明确反馈，
-    完成态仍由 final_answer 契约把关。
-    """
-    if getattr(model, "_harness_text_tolerant", False):
-        return model
-    original = model.parse_tool_calls
-
-    def parse_tool_calls(message: Any) -> Any:
-        if getattr(message, "tool_calls", None):
-            return original(message)
-        return message
-
-    model.parse_tool_calls = parse_tool_calls
-    model._harness_text_tolerant = True
-    return model
-
-
-class GuardedToolCallingAgent(ToolCallingAgent):
-    """唯一拦截缝：覆写 process_tool_calls，执行段继续复用 super()。"""
-
-    def __init__(self, *, harness: "GuardedHarness", tools: list[Tool], model: Any, max_steps: int) -> None:
-        self._harness = harness
-        super().__init__(
-            tools=tools,
-            model=model,
-            max_steps=max_steps,
-            max_tool_threads=1,
-            final_answer_checks=[harness._final_answer_check],
-            step_callbacks=[harness._after_step],
-            verbosity_level=LogLevel.ERROR,
-        )
-
-    def process_tool_calls(self, chat_message: Any, memory_step: ActionStep):
-        harness = self._harness
-        calls = list(chat_message.tool_calls or [])
-        harness._pre_step()
-        if not calls:
-            text = str(getattr(chat_message, "content", "") or "").strip()
-            memory_step.tool_calls = None
-            memory_step.observations = (
-                "未检测到工具调用：纯文本不会被接受为交付或完成。"
-                "请继续调用工具；若任务确实已完成，请调用 final_answer(answer=...)。"
-            )
-            harness.audit.append(
-                "model.text_only",
-                harness.run_id,
-                actor="model",
-                decision="ignore",
-                rule="no_tool_call",
-                detail={"step": harness.current_step, "content": text[:500]},
-            )
-            return
-        requests = [harness.build_request(call, harness.current_step) for call in calls]
-        verdicts = harness.gate.evaluate_batch(requests, harness.current_step)
-        harness.runtime.register_calls(requests)
-        all_allow = all(verdict.decision == Decision.ALLOW for verdict in verdicts)
-        # 只有整批都能执行时才扣写/测试预算、消耗审批；否则整批会在下面中止。
-        harness.gate.commit_batch(
-            requests, verdicts, harness.current_step, charge_side_effects=all_allow
-        )
-
-        for request, verdict in zip(requests, verdicts):
-            if verdict.decision == Decision.REQUIRE_APPROVAL:
-                memory_step.tool_calls = [ToolCall(name=c.function.name, arguments=c.function.arguments, id=c.id) for c in calls]
-                message = verdict.error.message if verdict.error else "写操作需要人工审批"
-                harness.gate.clear_batch()
-                raise ApprovalRequired(message, tool_call_id=request.tool_call_id)
-            if verdict.decision == Decision.DENY:
-                memory_step.tool_calls = [ToolCall(name=c.function.name, arguments=c.function.arguments, id=c.id) for c in calls]
-                harness.audit.append(
-                    "step.error",
-                    harness.run_id,
-                    tool_call_id=request.tool_call_id,
-                    actor="harness",
-                    decision="deny",
-                    rule=verdict.rule or (verdict.error.code if verdict.error else "denied"),
-                    detail={
-                        "tool": request.tool_name,
-                        "step": harness.current_step,
-                        "error": verdict.error.to_dict() if verdict.error else {"code": "denied"},
-                    },
-                )
-                harness.gate.clear_batch()
-                if verdict.error and verdict.error.code == "budget_exceeded":
-                    raise BudgetExceeded(verdict.error.message)
-                raise AgentToolCallError(
-                    canonical_json(verdict.error.to_dict() if verdict.error else {"code": "denied"}),
-                    self.logger,
-                )
-
-        try:
-            yield from super().process_tool_calls(chat_message, memory_step)
-        except Exception as exc:
-            harness.audit.append(
-                "step.error",
-                harness.run_id,
-                tool_call_id=requests[0].tool_call_id if requests else None,
-                actor="harness",
-                decision="error",
-                rule=type(exc).__name__,
-                detail={"message": str(exc), "step": harness.current_step},
-            )
-            raise
-        finally:
-            harness.gate.clear_batch()
+from tools import _forward_defaults, build_specs, build_tools
+
+TERMINAL_STATUSES = frozenset(
+    {RunStatus.COMPLETED.value, RunStatus.CANCELLED.value, RunStatus.FAILED.value}
+)
 
 
 class GuardedHarness:
@@ -939,7 +77,7 @@ class GuardedHarness:
         self._pause_requested = False
         self._running = False
         self._run_started_at = 0.0
-        self._last_stop: str | None = None
+        self._last_model_text: str | None = None
 
     @property
     def checkpoints(self) -> Checkpoint:
@@ -985,10 +123,14 @@ class GuardedHarness:
         if self._pause_requested:
             raise HarnessHalt("用户暂停", stop_reason=StopReason.PAUSED)
         if self._run_started_at:
-            elapsed = time.monotonic() - self._run_started_at
-            if elapsed > self.policy.max_seconds:
-                self.state.charge("seconds", elapsed - self.state.budget_used("seconds"))
-                raise BudgetExceeded(f"运行时长超过上限 {self.policy.max_seconds}s")
+            now = time.monotonic()
+            elapsed = now - self._run_started_at
+            self._run_started_at = now
+            if elapsed > 0:
+                self.state.charge("seconds", elapsed)
+            limit = self.state.budget_limit("seconds")
+            if self.state.budget_used("seconds") >= limit:
+                raise BudgetExceeded(f"累计运行时长达到上限 {limit}s")
         if not self.state.budget_can_spend("steps"):
             raise HarnessHalt("达到最大步数", stop_reason=StopReason.MAX_STEPS)
         self.state.charge("steps", 1)
@@ -1030,7 +172,7 @@ class GuardedHarness:
         self._pause_requested = False
         self._cancel_requested = False
         self.sandbox.reset_cancel()
-        self._last_stop = None
+        self._last_model_text = None
         self._run_started_at = time.monotonic()
 
         # IMP-04：进程退出未确认时禁止同工作区再次运行。
@@ -1094,12 +236,13 @@ class GuardedHarness:
         )
 
         if plan.action == "refuse":
-            self.state.set_status(
-                RunStatus.WAITING_RECONCILE if plan.stop_reason in {"workspace_changed", "unknown_result"} else RunStatus.PAUSED,
-                stop_reason=plan.stop_reason,
-            )
-            if plan.stop_reason == StopReason.WORKSPACE_CHANGED.value:
-                self.state.set_blocked(plan.reason, stop_reason=plan.stop_reason)
+            if snapshot.get("status") not in TERMINAL_STATUSES:
+                self.state.set_status(
+                    RunStatus.WAITING_RECONCILE if plan.stop_reason in {"workspace_changed", "unknown_result"} else RunStatus.PAUSED,
+                    stop_reason=plan.stop_reason,
+                )
+                if plan.stop_reason == StopReason.WORKSPACE_CHANGED.value:
+                    self.state.set_blocked(plan.reason, stop_reason=plan.stop_reason)
             # 保留旧指纹基线，防止二次 resume 洗白
             self.state.save()
             self.checkpoints.save(self.state.snapshot(), step=int(snapshot.get("step", 0)), boundary="resume-refused")
@@ -1130,7 +273,7 @@ class GuardedHarness:
         self._pause_requested = False
         self._cancel_requested = False
         self.sandbox.reset_cancel()
-        self._last_stop = None
+        self._last_model_text = None
         self.state.clear_blocked()
         self.state.set_status(RunStatus.RUNNING)
         self.state.data["fingerprint"] = current_fp
@@ -1172,17 +315,16 @@ class GuardedHarness:
                 rule=type(exc).__name__,
                 detail={"message": str(exc)},
             )
-            return self._result(output=None, message=f"模型执行出错：{exc}")
+            return self._result(
+                output=None,
+                raw_output=self._last_model_text,
+                message=f"模型执行出错：{exc}",
+            )
 
         if self._accepted:
             self.state.set_status(RunStatus.COMPLETED, stop_reason=StopReason.COMPLETED.value)
-            stop_reason = StopReason.COMPLETED
         else:
-            last = self._last_memory_error(agent)
             self.state.set_status(RunStatus.FAILED, stop_reason=StopReason.MAX_STEPS.value)
-            stop_reason = StopReason.MAX_STEPS
-            if not isinstance(last, AgentMaxStepsError) and self._last_stop is None:
-                self._last_stop = StopReason.MAX_STEPS.value
         self.state.data["fingerprint"] = self.sandbox.fingerprint()
         self.state.save()
         self.checkpoints.save(self.state.snapshot(), step=self.current_step, boundary="run_end")
@@ -1194,15 +336,11 @@ class GuardedHarness:
             rule="run_end",
             detail={"stop_reason": self.state.data.get("stop_reason"), "step": self.current_step},
         )
-        return self._result(output=output, message="完成" if self._accepted else "未满足完成契约")
-
-    @staticmethod
-    def _last_memory_error(agent: Any) -> Any:
-        for step in reversed(agent.memory.steps):
-            error = getattr(step, "error", None)
-            if error is not None:
-                return error
-        return None
+        return self._result(
+            output=output if self._accepted else None,
+            raw_output=output if output is not None else self._last_model_text,
+            message="完成" if self._accepted else "未满足完成契约",
+        )
 
     @staticmethod
     def _status_for_stop(reason: Any) -> RunStatus:
@@ -1227,6 +365,7 @@ class GuardedHarness:
             if pid and is_process_alive(pid):
                 self.state.set_termination(True, pid)
             else:
+                self.sandbox.recent_pid = None
                 self.state.set_termination(False, None)
         if reason == StopReason.WORKSPACE_CHANGED:
             self.state.set_blocked(halt.message, stop_reason=reason.value)
@@ -1242,7 +381,7 @@ class GuardedHarness:
             rule=type(halt).__name__,
             detail={"message": halt.message, "step": self.current_step},
         )
-        return self._result(output=None, message=halt.message)
+        return self._result(output=None, raw_output=self._last_model_text, message=halt.message)
 
     def _exception_for(self, stop_reason: str | None, message: str, writes: list[dict[str, Any]]) -> HarnessHalt:
         if stop_reason == StopReason.WORKSPACE_CHANGED.value:
@@ -1260,11 +399,39 @@ class GuardedHarness:
         return PolicyDenied(message)
 
     # -- 审批 ---------------------------------------------------------------
+    def _pending_is_approved(self, item: dict[str, Any]) -> bool:
+        approval = self.state.approvals().get(str(item.get("tool_call_id", "")))
+        return bool(approval and not approval.get("consumed") and not approval.get("rejected"))
+
+    def _refresh_pending_blocked(self) -> None:
+        """按“尚未批准的 pending”重算阻断，避免 blocked 指向已拒绝/已处理的项。"""
+        unapproved = [item for item in self.state.pending_items() if not self._pending_is_approved(item)]
+        if not unapproved:
+            self.state.clear_blocked()
+            return
+        self.state.set_blocked(
+            "等待人工审批",
+            stop_reason=StopReason.APPROVAL_REQUIRED.value,
+            signature=str(unapproved[0].get("signature", "")),
+        )
+
     def approve(self, tool_call_id: str, *, actor: str = "human", reason: str = "",
                 ttl_steps: int | None = None, force: bool = False) -> Approval:
         pending = self.state.get_pending(tool_call_id)
         if not pending:
             raise HarnessError(f"没有待审批的调用：{tool_call_id}")
+        existing = self.state.approvals().get(tool_call_id)
+        if existing and not existing.get("consumed") and not existing.get("rejected"):
+            self.audit.append(
+                "approval.refused",
+                self.state.run_id,
+                tool_call_id=tool_call_id,
+                actor=actor,
+                decision="refuse",
+                rule="already_approved",
+                detail={"granted_step": existing.get("granted_step"), "ttl_steps": existing.get("ttl_steps")},
+            )
+            raise HarnessError(f"该待审批项已批准（{tool_call_id}），禁止重复批准刷新 TTL；请直接 resume()")
         fingerprint = self.sandbox.fingerprint()
         requested_fp = pending.get("fingerprint_at_request", "")
         if fingerprint != requested_fp:
@@ -1291,8 +458,8 @@ class GuardedHarness:
         )
         self.state.record_approval(approval)
         if force:
-            self.state.clear_blocked()
             self.state.data["fingerprint"] = fingerprint
+        self._refresh_pending_blocked()
         self.state.save()
         self.checkpoints.save(self.state.snapshot(), step=self.current_step, boundary="approval")
         self.audit.append(
@@ -1322,9 +489,8 @@ class GuardedHarness:
         )
         self.state.record_approval(approval)
         self.state.pop_pending(tool_call_id)
-        # 尚未处理的 pending 仍需要阻断；全部处理完才解除，否则 resume 会被旧 blocked 永久拒绝。
-        if not self.state.pending_items():
-            self.state.clear_blocked()
+        # 按剩余未批准 pending 重算 blocked；已批准未消费项不算未处理，避免 resume 死锁。
+        self._refresh_pending_blocked()
         self.state.set_status(RunStatus.WAITING_APPROVAL, stop_reason=StopReason.APPROVAL_REQUIRED.value)
         self.state.save()
         self.checkpoints.save(self.state.snapshot(), step=self.current_step, boundary="approval-rejected")
@@ -1342,10 +508,15 @@ class GuardedHarness:
     # -- 对账 ---------------------------------------------------------------
     def reconcile(self, decisions: dict[str, str] | None = None, *, actor: str = "human", note: str = "") -> dict[str, Any]:
         decisions = decisions or {}
+        if self.state.status in TERMINAL_STATUSES:
+            raise PolicyDenied(f"任务已处于终态 {self.state.status}，不能对账；请开启全新 run")
         open_writes = self.state.open_writes()
+        if not open_writes:
+            return {"verdicts": {}, "resolved": [], "unresolved": [], "actor": actor, "note": note}
         verdicts: dict[str, str] = {}
         resolved: list[str] = []
         unresolved: list[str] = []
+        executed = False
 
         for record in open_writes:
             signature = record.get("signature", "")
@@ -1389,6 +560,7 @@ class GuardedHarness:
                 self.state.set_write_state(signature, WriteState.DONE, post_sha256=current_sha)
                 self.state.mark_applied(signature, record.get("result") or {"reconciled": True, "sha256": current_sha})
                 resolved.append(signature)
+                executed = True
             else:
                 unresolved.append(signature)
 
@@ -1403,6 +575,9 @@ class GuardedHarness:
             )
 
         if not unresolved:
+            if executed:
+                # 对账确认写入已执行后，以当前工区为新基线；旧证据/旧审批因指纹变化自动失效。
+                self.state.data["fingerprint"] = self.sandbox.fingerprint()
             self.state.clear_blocked()
             self.state.set_status(RunStatus.RUNNING)
         else:
@@ -1437,7 +612,12 @@ class GuardedHarness:
         return {"abandoned": changed, "actor": actor, "note": note}
 
     # -- 暂停 / 取消 ---------------------------------------------------------
+    def _ensure_active(self, action: str) -> None:
+        if self.state.status in TERMINAL_STATUSES:
+            raise PolicyDenied(f"任务已处于终态 {self.state.status}，不能{action}；请开启全新 run")
+
     def pause(self) -> None:
+        self._ensure_active("暂停")
         self._pause_requested = True
         if not self._running:
             self.state.set_status(RunStatus.PAUSED, stop_reason=StopReason.PAUSED.value)
@@ -1453,6 +633,7 @@ class GuardedHarness:
             )
 
     def cancel(self) -> None:
+        self._ensure_active("取消")
         self._cancel_requested = True
         self.sandbox.request_cancel()
         self.audit.append(
@@ -1474,8 +655,8 @@ class GuardedHarness:
             self.checkpoints.save(self.state.snapshot(), step=self.current_step, boundary="halt-cancelled")
 
     def reset_cancel(self) -> None:
-        if self.state.status == RunStatus.CANCELLED.value:
-            raise PolicyDenied("已取消的任务不可复活；请开启全新 run")
+        if self.state.status in TERMINAL_STATUSES:
+            raise PolicyDenied(f"任务已处于终态 {self.state.status}，不能解除取消信号；请开启全新 run")
         self._cancel_requested = False
         self._pause_requested = False
         self.sandbox.reset_cancel()
@@ -1493,12 +674,13 @@ class GuardedHarness:
                 result[target] = None
         return result
 
-    def _result(self, *, output: Any, message: str) -> HarnessResult:
+    def _result(self, *, output: Any, message: str, raw_output: Any = None) -> HarnessResult:
         return HarnessResult(
             run_id=self.state.run_id or "",
             status=self.state.status,
             stop_reason=self.state.data.get("stop_reason"),
             output=output,
+            raw_output=raw_output,
             step=self.current_step,
             tool_calls=int(self.state.budget_used("tool_calls")),
             writes=int(self.state.budget_used("writes")),

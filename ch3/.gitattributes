@@ -1,0 +1,3 @@
+# 交付产物按原始字节存取，避免 Git 在检入/检出时转换行尾（CRLF/LF），
+# 导致 state.json 的 post_sha256 与仓库内 workspace 字节不一致。
+artifacts/** -text

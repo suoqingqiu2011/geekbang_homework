@@ -97,12 +97,12 @@ def workspace(tmp_path: Path) -> Path:
     (root / "src").mkdir(parents=True)
     (root / "tests").mkdir()
     (root / "artifacts").mkdir()
-    (root / "src" / "__init__.py").write_text("", encoding="utf-8")
-    (root / "src" / "app.py").write_text(SAMPLE_SOURCE, encoding="utf-8")
+    (root / "src" / "__init__.py").write_text("", encoding="utf-8", newline="\n")
+    (root / "src" / "app.py").write_text(SAMPLE_SOURCE, encoding="utf-8", newline="\n")
     for name in ("test_target.py", "test_boundary.py", "test_regression.py"):
-        (root / "tests" / name).write_text(SAMPLE_TEST, encoding="utf-8")
-    (root / "tests" / "test_slow.py").write_text(SLOW_TEST, encoding="utf-8")
-    (root / "artifacts" / "sleep.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+        (root / "tests" / name).write_text(SAMPLE_TEST, encoding="utf-8", newline="\n")
+    (root / "tests" / "test_slow.py").write_text(SLOW_TEST, encoding="utf-8", newline="\n")
+    (root / "artifacts" / "sleep.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8", newline="\n")
     return root
 
 

@@ -44,6 +44,7 @@ def _blank(limits: BudgetLimits) -> dict[str, Any]:
             "used": {"steps": 0, "tool_calls": 0, "writes": 0, "test_runs": 0, "seconds": 0.0},
         },
         "ledger": {},
+        "consecutive": {"signature": None, "count": 0},
         "pending": {},
         "approvals": {},
         "writes": {},
@@ -177,9 +178,6 @@ class StateStore:
     def budget_limit(self, key: str) -> float:
         return self._limit_for(key)
 
-    def budget_ok(self, key: str) -> bool:
-        return self.budget_used(key) <= self._limit_for(key)
-
     def budget_can_spend(self, key: str) -> bool:
         return self.budget_used(key) < self._limit_for(key)
 
@@ -187,21 +185,12 @@ class StateStore:
         used = self.data["budget"]["used"]
         used[key] = float(used.get(key, 0.0)) + float(amount)
 
-    def exhausted(self) -> bool:
-        for key in ("steps", "tool_calls", "writes", "test_runs", "seconds"):
-            if not self.budget_can_spend(key):
-                return True
-        return False
-
     # -- 台账 ---------------------------------------------------------------
     def ledger_entry(self, signature: str) -> dict[str, Any]:
         return self.data["ledger"].setdefault(
             signature,
             {"count": 0, "attempts": 0, "pending_count": 0, "tool_call_ids": [], "applied": False, "result": None},
         )
-
-    def ledger_count(self, signature: str) -> int:
-        return int(self.ledger_entry(signature).get("count", 0))
 
     def ledger_attempts(self, signature: str) -> int:
         return int(self.ledger_entry(signature).get("attempts", 0))
@@ -246,6 +235,25 @@ class StateStore:
         entry = self.ledger_entry(signature)
         entry["applied"] = False
         entry["result"] = None
+
+    # -- 连续重复 -----------------------------------------------------------
+    def _consecutive(self) -> dict[str, Any]:
+        return self.data.setdefault("consecutive", {"signature": None, "count": 0})
+
+    def consecutive_signature(self) -> str | None:
+        return self._consecutive().get("signature")
+
+    def consecutive_count(self) -> int:
+        return int(self._consecutive().get("count", 0))
+
+    def record_consecutive(self, signature: str) -> int:
+        entry = self._consecutive()
+        if entry.get("signature") == signature:
+            entry["count"] = int(entry.get("count", 0)) + 1
+        else:
+            entry["signature"] = signature
+            entry["count"] = 1
+        return int(entry["count"])
 
     # -- 待审批 -------------------------------------------------------------
     def record_pending(
@@ -317,16 +325,6 @@ class StateStore:
         if item:
             item["consumed"] = True
 
-    def reject_approval(self, tool_call_id: str, *, actor: str, reason: str) -> dict[str, Any] | None:
-        item = self.data["approvals"].get(tool_call_id)
-        if not item:
-            return None
-        item["rejected"] = True
-        item["actor"] = actor
-        item["reason"] = reason
-        item["at"] = now_iso()
-        return item
-
     # -- 写入 ---------------------------------------------------------------
     def write_intent(
         self,
@@ -381,18 +379,6 @@ class StateStore:
         record["state"] = state.value if isinstance(state, WriteState) else str(state)
         record.update(fields)
         record["at"] = now_iso()
-
-    def fail_intents(self, *, session: str | None = None, state: WriteState = WriteState.UNCERTAIN) -> list[str]:
-        changed = []
-        for sig, record in self.data["writes"].items():
-            if record.get("state") != WriteState.INTENT.value:
-                continue
-            if session is not None and record.get("session") != session:
-                continue
-            record["state"] = state.value
-            record["at"] = now_iso()
-            changed.append(sig)
-        return changed
 
     def writes(self) -> dict[str, dict[str, Any]]:
         return self.data["writes"]
@@ -523,9 +509,6 @@ class StateStore:
             "at": now_iso(),
         }
 
-    def reconcile_records(self) -> dict[str, dict[str, Any]]:
-        return self.data["reconcile"]
-
     # -- 阻断 / 终止 ---------------------------------------------------------
     def set_blocked(self, reason: str, *, stop_reason: str | None = None, signature: str = "") -> None:
         self.data["blocked"] = {
@@ -561,17 +544,5 @@ class StateStore:
         return self.data["artifacts"]
 
     # -- 兼容别名 -----------------------------------------------------------
-    def ledger(self) -> dict[str, Any]:
-        return self.data["ledger"]
-
-    def pending(self) -> dict[str, Any]:
-        return self.data["pending"]
-
     def approvals(self) -> dict[str, Any]:
         return self.data["approvals"]
-
-    def iter_open_writes(self) -> Iterable[dict[str, Any]]:
-        return self.open_writes()
-
-    def iter_open_tests(self) -> Iterable[dict[str, Any]]:
-        return self.open_tests()

@@ -79,6 +79,17 @@ def _find_valid_approval(snapshot: dict[str, Any], signature: str, fingerprint: 
     return None
 
 
+def _pending_all_approved(snapshot: dict[str, Any], fingerprint: str, step: int) -> bool:
+    """所有剩余 pending 都已有有效批准票时，blocked 不应继续阻断恢复。"""
+    pending = list((snapshot.get("pending") or {}).values())
+    if not pending:
+        return False
+    return all(
+        _find_valid_approval(snapshot, item.get("signature", ""), fingerprint, step) is not None
+        for item in pending
+    )
+
+
 def _exhausted(snapshot: dict[str, Any]) -> bool:
     budget = snapshot.get("budget") or {}
     limits = budget.get("limits") or {}
@@ -116,12 +127,14 @@ def plan_resume(
     ]
 
     status = snapshot.get("status")
-    if status in {"completed", "cancelled"}:
-        return ResumePlan(
-            "refuse",
-            f"任务已是终态：{status}",
-            StopReason.COMPLETED.value if status == "completed" else StopReason.CANCELLED.value,
-        )
+    if status in {"completed", "cancelled", "failed"}:
+        if status == "completed":
+            stop_reason = StopReason.COMPLETED.value
+        elif status == "cancelled":
+            stop_reason = StopReason.CANCELLED.value
+        else:
+            stop_reason = snapshot.get("stop_reason") or StopReason.POLICY_DENIED.value
+        return ResumePlan("refuse", f"任务已是终态：{status}", stop_reason)
 
     termination = snapshot.get("termination") or {}
     if termination.get("unconfirmed"):
@@ -140,7 +153,13 @@ def plan_resume(
         )
 
     stored_fp = snapshot.get("fingerprint")
-    if stored_fp and stored_fp != fingerprint:
+    fingerprint_changed = bool(stored_fp and stored_fp != fingerprint)
+    write_caused_change = fingerprint_changed and any(
+        record.get("target")
+        and current_shas.get(record.get("target", "")) != record.get("pre_sha256")
+        for record in open_writes
+    )
+    if fingerprint_changed and not write_caused_change:
         return ResumePlan(
             "refuse",
             "工作区指纹与存档不一致，旧证据与旧审批失效",
@@ -156,8 +175,12 @@ def plan_resume(
         if blocked.get("stop_reason") == StopReason.APPROVAL_REQUIRED.value:
             allowed = _find_valid_approval(
                 snapshot, blocked.get("signature", ""), fingerprint, step
-            ) is not None
-        if not allowed:
+            ) is not None or _pending_all_approved(snapshot, fingerprint, step)
+        legacy_workspace_block = (
+            write_caused_change
+            and blocked.get("stop_reason") == StopReason.WORKSPACE_CHANGED.value
+        )
+        if not allowed and not legacy_workspace_block:
             return ResumePlan(
                 "refuse",
                 f"存在阻断标记：{blocked.get('reason', '')}",
@@ -248,8 +271,12 @@ class Checkpoint:
             payload = json.loads(target.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return None
+        if not isinstance(payload, dict):
+            return None
         snapshot = payload.get("snapshot")
         checksum = payload.get("checksum")
-        if isinstance(snapshot, dict) and checksum and checksum != sha256_text(canonical_json(snapshot)):
+        if not isinstance(snapshot, dict) or not isinstance(checksum, str) or not checksum:
+            return None
+        if checksum != sha256_text(canonical_json(snapshot)):
             return None
         return payload

@@ -102,7 +102,7 @@ class AuditLog:
             "prev_hash": prev,
         }
         body["hash"] = "h:" + sha256_text(prev + canonical_json(body))
-        with open(self.path, "a", encoding="utf-8") as handle:
+        with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
             handle.write(canonical_json(body) + "\n")
         self._write_head(seq, body["hash"])
         self._seq = seq

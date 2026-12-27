@@ -49,6 +49,12 @@ def test_checkpoint_atomic_roundtrip_and_tamper(tmp_path):
     path.write_text(json.dumps(data), encoding="utf-8")
     assert checkpoint.load(path) is None
 
+    path_missing_checksum = checkpoint.save(snapshot, step=4, boundary="after_step")
+    data = json.loads(path_missing_checksum.read_text(encoding="utf-8"))
+    data.pop("checksum")
+    path_missing_checksum.write_text(json.dumps(data), encoding="utf-8")
+    assert checkpoint.load(path_missing_checksum) is None
+
 
 def test_checkpoint_latest_uses_step_order(tmp_path):
     checkpoint = Checkpoint(tmp_path / "cp")
@@ -85,6 +91,37 @@ def test_plan_resume_priority_and_workspace_change():
     assert plan.fingerprint_changed
 
 
+def test_plan_resume_write_caused_workspace_change_requires_reconcile():
+    open_write = {
+        "state": "intent",
+        "signature": "sig:1",
+        "target": "src/app.py",
+        "pre_sha256": "aaa",
+    }
+    bricked = _snapshot(
+        writes={"sig:1": open_write},
+        blocked={"reason": "工作区指纹与存档不一致", "stop_reason": "workspace_changed"},
+    )
+    for snapshot in (_snapshot(writes={"sig:1": open_write}), bricked):
+        plan = plan_resume(
+            snapshot,
+            fingerprint="fp:v1:bbb",
+            current_shas={"src/app.py": "bbb"},
+        )
+        assert plan.action == "reconcile"
+        assert plan.stop_reason == StopReason.UNKNOWN_RESULT.value
+        assert plan.writes
+
+    # 目标文件仍是写入前内容、变化来自其他文件：仍按外部工区变化拒绝。
+    unchanged = plan_resume(
+        _snapshot(writes={"sig:1": open_write}),
+        fingerprint="fp:v1:bbb",
+        current_shas={"src/app.py": "aaa"},
+    )
+    assert unchanged.action == "refuse"
+    assert unchanged.stop_reason == StopReason.WORKSPACE_CHANGED.value
+
+
 def test_plan_resume_unknown_test_blocks_before_anything_else():
     plan = plan_resume(
         _snapshot(tests={"sig:t": {"state": "intent", "signature": "sig:t"}}),
@@ -106,6 +143,28 @@ def test_plan_resume_refuses_unconfirmed_termination():
     plan = plan_resume(_snapshot(termination={"unconfirmed": True, "pid": 10}), fingerprint="fp:v1:aaa")
     assert plan.action == "refuse"
     assert plan.stop_reason == StopReason.UNKNOWN_RESULT.value
+
+
+def test_plan_resume_refuses_failed_status():
+    plan = plan_resume(_snapshot(status="failed", stop_reason="model_error", blocked=None), fingerprint="fp:v1:aaa")
+    assert plan.action == "refuse"
+    assert plan.stop_reason == "model_error"
+
+
+def test_resume_refusal_keeps_failed_terminal_status(workspace):
+    from contracts import PolicyDenied, RunStatus
+
+    harness, _ = make_harness(workspace, [], max_steps=2)
+    harness.state.reset_state("失败样本", harness.policy.limits())
+    harness.state.begin_session()
+    harness.state.set_status(RunStatus.FAILED, stop_reason="model_error")
+    harness.state.data["fingerprint"] = harness.sandbox.fingerprint()
+    harness.state.save()
+    harness.checkpoints.save(harness.state.snapshot(), step=1, boundary="halt-model_error")
+    with pytest.raises(PolicyDenied):
+        harness.resume()
+    assert harness.state.status == RunStatus.FAILED.value
+    assert harness.state.data["stop_reason"] == "model_error"
 
 
 def test_state_ledger_release_allows_retry(tmp_path):
@@ -148,6 +207,9 @@ def test_abandon_tests_unblocks_resume(workspace):
     with pytest.raises(UnknownResult):
         resumed.resume()
     assert resumed.state.open_tests()
+    ok, message = resumed.checker.check()
+    assert not ok
+    assert "未销记" in message
 
     outcome = resumed.abandon_tests(actor="ops", note="进程崩溃，测试结果不可判定")
     assert "sig:test" in outcome["abandoned"]
@@ -275,6 +337,41 @@ def test_c3_resume_in_new_process_skips_completed_writes(workspace):
     assert any(
         e.get("event") == "gate.decision"
         and e.get("decision") == "deny"
-        and e.get("rule") in {"repeat_limit", "duplicate_write"}
+        and e.get("rule") in {"repeat_limit_cumulative", "duplicate_write"}
         for e in events
+    )
+
+
+def test_consecutive_count_persists_in_snapshot_and_resume(workspace):
+    read_call = call("read_file", path="src/app.py")
+    harness, model = make_harness(
+        workspace,
+        [read_call, read_call, call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED)],
+        max_steps=8,
+    )
+    first = harness.run("连续读取后写入")
+    assert first.status == "waiting_approval"
+    snapshot = harness.checkpoints.latest()["snapshot"]
+    assert snapshot["consecutive"]["count"] == 2
+    assert snapshot["consecutive"]["signature"].startswith("sig:")
+
+    pending = harness.state.pending_items()[0]
+    fresh = GuardedHarness(workspace, model, policy=harness.policy)
+    fresh.approve(pending["tool_call_id"], actor="reviewer", reason="确认")
+    model.script.extend(
+        [
+            call("read_file", path="src/app.py"),
+            call("write_file", path="src/app.py", content=SAMPLE_SOURCE_PATCHED),
+            call("run_test", scope="target"),
+            call("final_answer", answer="已修复"),
+        ]
+    )
+    second = fresh.resume()
+    assert second.status == "completed", second.message
+    events = _audit_events(workspace, fresh.run_id)
+    assert any(
+        item.get("event") == "gate.decision"
+        and item.get("decision") == "deny"
+        and item.get("rule") == "repeat_limit_consecutive"
+        for item in events
     )
