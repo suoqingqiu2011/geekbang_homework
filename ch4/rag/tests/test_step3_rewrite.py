@@ -1,10 +1,10 @@
-"""step3 改写：只改目标小节，且不得改变行尾。"""
+"""step3 公开行为：只改目标小节、保留行尾、基线快照不覆盖、恢复往返。"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from scripts.step3_update_verify import _restore_baseline, _snapshot_baseline, rewrite_section
+from scripts.step3_update_verify import rewrite_section
 
 DOC = (
     "# 登录流程\r\n"
@@ -54,25 +54,25 @@ def test_rewrite_is_idempotent(tmp_path: Path) -> None:
     assert "历史值 15 分钟" in after
 
 
-def test_snapshot_does_not_overwrite_baseline_with_new_value(tmp_path: Path) -> None:
-    path = _target(tmp_path)
-    baseline = tmp_path / ".baseline" / "login-flow.md"
+def test_baseline_snapshot_does_not_overwrite_with_updated_value(step3_env) -> None:
+    baseline = step3_env.settings.storage_dir / ".baseline" / "login-flow.md"
+    original = step3_env.target.read_bytes()
 
-    assert _snapshot_baseline(path, baseline) is True
-    original = baseline.read_bytes()
-    rewrite_section(path, "15 分钟", "20 分钟")
+    assert step3_env.run_cli() == 0
+    assert baseline.read_bytes() == original
 
-    assert _snapshot_baseline(path, baseline) is False
+    assert step3_env.run_cli() == 0
     assert baseline.read_bytes() == original
 
 
-def test_restore_round_trip_preserves_bytes(tmp_path: Path) -> None:
-    path = _target(tmp_path)
-    baseline = tmp_path / ".baseline" / "login-flow.md"
-    _snapshot_baseline(path, baseline)
-    original = path.read_bytes()
+def test_restore_round_trip_preserves_bytes(step3_env, capsys) -> None:
+    original = step3_env.target.read_bytes()
 
-    rewrite_section(path, "15 分钟", "20 分钟")
-    assert "20 分钟" in path.read_text(encoding="utf-8")
-    assert _restore_baseline(baseline, path) is True
-    assert path.read_bytes() == original
+    assert step3_env.run_cli() == 0
+    assert "**20 分钟**" in step3_env.target.read_text(encoding="utf-8")
+
+    assert step3_env.run_cli("--restore") == 0
+    assert step3_env.target.read_bytes() == original
+
+    out = capsys.readouterr().out
+    assert "恢复完成" in out

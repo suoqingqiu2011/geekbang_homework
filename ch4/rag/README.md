@@ -57,7 +57,8 @@ rag/
     ├── test_hybrid_fusion.py
     ├── test_formatting.py
     ├── test_providers_retry.py
-    └── test_step3_rewrite.py
+    ├── test_step3_rewrite.py
+    └── test_step3_e2e.py
 ```
 
 ---
@@ -616,6 +617,9 @@ Git Bash / MINGW64：
 
 > 对应关系：脚本与参数相同，仅路径分隔符与解释器入口不同；`--restore` 的断言与退出码在两种 shell 下一致。
 
+恢复 15 分钟基线：
+![恢复15分钟基线](../docs/rag/恢复15分钟基线.png)
+
 执行过程（只走 `[R]`，不会执行上面的 `[0]`–`[E]`）：
 
 ```
@@ -726,7 +730,7 @@ Git Bash / MINGW64（用 `&&` 实现同样效果）：
 | 函数名 | 必须以 `test_` 开头 |
 | 导入 | `tests/conftest.py` 已把工程根加入 `sys.path`，可直接 `from rag_core.xxx import ...` |
 | 隔离 | 不访问网络、不改真实 `data/`、不写真实 `storage/`；内容相关断言用 `tmp_path` 合成语料，真实语料只做只读冒烟 |
-| 断言 | 只断言外部行为（返回值、错误码、文件是否存在）；纯文件改写/快照 helper 可直接测试，不测需要网络或模型的内部实现 |
+| 断言 | 只断言外部行为（返回值、错误码、报告内容、文件是否存在及字节）；step3 通过公开入口（`main`/`run`）测试，不导入私有实现，不测需要网络或模型的内部实现 |
 
 ### 8.2 现有测试清单
 
@@ -740,9 +744,10 @@ Git Bash / MINGW64（用 `&&` 实现同样效果）：
 | `tests/test_hybrid_fusion.py` | 加权 RRF 排序与分数、零分候选过滤、复用已取结果的 `fuse`、与官方 `RECIPROCAL_RANK` 等权对比、`hit_map` 排名口径、命中构成统计 | 7 |
 | `tests/test_formatting.py` | 报告写入失败时降级为仅屏幕输出 | 1 |
 | `tests/test_providers_retry.py` | 4xx 不重试、429/5xx 重试、未知异常不重试、成功直返、`OpenAICompatible` 未知模型、key 脱敏 | 7 |
-| `tests/test_step3_rewrite.py` | 仅改目标小节、保留 CRLF、重复执行幂等、基线快照不覆盖、恢复往返 | 5 |
+| `tests/test_step3_rewrite.py` | 仅改目标小节、保留 CRLF、重复执行幂等、基线快照不覆盖、恢复往返（公开入口验证） | 5 |
+| `tests/test_step3_e2e.py` | `MockEmbedding` / `MockLLM` + 临时语料走 step3 公开入口，完整跑通 A1–A8、报告落盘与索引切换 | 1 |
 
-合计 70 个用例。`test_index_lifecycle.py`、`test_hybrid_fusion.py` 使用 `MockEmbedding` / `MockLLM`，**完全离线**，不需要下载 BGE，也不会调用任何 API。
+合计 71 个用例。`test_index_lifecycle.py`、`test_hybrid_fusion.py`、`test_step3_e2e.py` 使用 `MockEmbedding` / `MockLLM`，**完全离线**，不需要下载 BGE，也不会调用任何 API。
 
 ### 8.3 运行命令
 
@@ -805,14 +810,14 @@ Git Bash 对照（同一组命令，仅路径分隔符与引号规则不同）�
 | `s` | 跳过 |
 | `x` | 预期失败（xfail） |
 
-**汇总行**（下面是示例；本工程当前实测为 `70 passed`，没有失败用例）：
+**汇总行**（下面是示例；本工程当前实测为 `71 passed`，没有失败用例）：
 
 ```
-==================== 70 passed in 12.45s ====================
+==================== 71 passed in 25.74s ====================
 ```
 
-- `70 passed`：全部通过；
-- 若出现 `1 failed, 69 passed`：表示有 1 个用例的断言不成立，先看 `FAILED tests/xxx.py::test_yyy` 段，以及紧随其后的 `assert` 行与期望值；
+- `71 passed`：全部通过；
+- 若出现 `1 failed, 70 passed`：表示有 1 个用例的断言不成立，先看 `FAILED tests/xxx.py::test_yyy` 段，以及紧随其后的 `assert` 行与期望值；
 - `ERROR`：通常是导入或 fixture 问题，先看首行 `ImportError` / `ModuleNotFoundError`；
 - `no tests ran`：文件不以 `test_` 开头，或未在 `tests/` 下，或 `-k` 过滤掉了全部用例。
 
@@ -891,7 +896,7 @@ def test_bad_backend(monkeypatch) -> None:
 **编写原则**：
 
 1. **只测外部行为**：断言返回值、错误码、文件是否生成；不要断言私有函数、内部变量。
-2. **不触网**：Embedding 用 `MockEmbedding`，LLM 用 monkeypatch 替换 `complete_with_fallback`。
+2. **不触网**：Embedding 用 `MockEmbedding`，LLM 用 `MockLLM` 子类（按证据编号引用）或 monkeypatch 替换 `complete_with_fallback`；step3 端到端测试复用 `tests/conftest.py` 的 `step3_env` 夹具。
 3. **不改真实数据**：需要改动语料时先 `shutil.copytree` 到 `tmp_path`，再 `dataclasses.replace(settings, data_dir=...)`。
 4. **可重复**：同一用例跑两次结果一致；不依赖执行顺序。
 5. **命名即文档**：`test_<对象>_<行为>_<预期>`，例如 `test_marker_mismatch_raises_e02`。
