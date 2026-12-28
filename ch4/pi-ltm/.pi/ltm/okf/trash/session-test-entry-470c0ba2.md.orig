@@ -1,0 +1,37 @@
+---
+type: "Memory"
+title: "会话测试入口"
+description: "测试文件：`tests/auth/test_session.py`"
+generated:
+  by: "process:pi-okf-memory"
+  at: "2026-12-27T08:43:27.540Z"
+id: "mem_470c0ba2"
+key: "session-test-entry"
+project: "/mnt/c/projet/homework/ch4/pi-ltm"
+projectId: "de897e867f77"
+sources:
+  -
+    resource: "tests/auth/test_session.py"
+tags: ["memory", "testing", "e2e", "unittest", "kind:fact"]
+status: "deprecated"
+lifecycle: "deprecated"
+sourceFingerprints:
+  -
+    resource: "tests/auth/test_session.py"
+    sha256: "e529b1f5efbabe4ef937063a23a21db0943188e8dadb523c613da1983097f40f"
+    mtime: 1795064494
+    size: 5603
+revision: 1
+---
+
+# Content
+
+- 测试文件：`tests/auth/test_session.py`
+- 运行命令：`python -m unittest tests.auth.test_session -v`（需在 `pi-ltm` 根目录执行）
+- 覆盖用例：登录成功返回 token、错误密码 401、缺字段 400、无 token 访问 profile 401、带 token 访问 profile 200（共 5 个用例）
+- 前置条件：`login_demo` 位于 `../login_demo`（可用 `LOGIN_DEMO_ROOT` 覆盖），端口 3001 需空闲；`setUpModule()` 会在缺少 `dist/server.js` 时先执行 `npm run build` 并等待 `/health` 就绪
+- 运行产物：`tests/.artifacts/server.log`
+
+# Citations
+
+[1] tests/auth/test_session.py

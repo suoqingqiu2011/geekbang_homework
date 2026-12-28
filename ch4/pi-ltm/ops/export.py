@@ -17,8 +17,8 @@ def main() -> int:
     options = parser.parse_args()
 
     plugin_root = Path(__file__).resolve().parents[1]
-    config = memory.load_config(plugin_root, options.project)
     info = project.resolve(options.project, None)
+    config = memory.load_config(plugin_root, info["path"])
     bundle = memory._scope_root(info, "project", config) / "okf"
     if not bundle.is_dir():
         print(f"bundle not found: {bundle}")

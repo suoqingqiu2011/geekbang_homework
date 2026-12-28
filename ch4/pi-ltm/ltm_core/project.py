@@ -43,9 +43,34 @@ def project_id(canonical: str) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
 
 
+def _cross_os_forms(canonical: str) -> set[str]:
+    """Cross-platform spellings of the same path so ids survive OS switches."""
+    forms: set[str] = {canonical}
+    mount = _MNT.match(canonical)
+    if mount:
+        drive = mount.group(1).upper()
+        rest = mount.group(2).replace("/", "\\")
+        forms.add(f"{drive}:\\{rest}")
+        forms.add(f"{drive.lower()}:\\{rest}")
+    else:
+        drive = _DRIVE.match(canonical)
+        if drive:
+            rest = drive.group(2).replace("\\", "/")
+            forms.add(f"/mnt/{drive.group(1).lower()}/{rest}")
+    return forms
+
+
+def project_ids(canonical: str) -> list[str]:
+    return sorted({project_id(form) for form in _cross_os_forms(canonical)})
+
+
 def resolve(raw: str | None, cwd: str | None = None) -> dict:
     canonical = normalize(raw, cwd)
-    return {"path": canonical, "project_id": project_id(canonical)}
+    return {
+        "path": canonical,
+        "project_id": project_id(canonical),
+        "project_ids": project_ids(canonical),
+    }
 
 
 def allowed_roots(cwd: str | None, extra: list[str] | None = None) -> list[str]:

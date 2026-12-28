@@ -36,7 +36,7 @@ def main() -> int:
         "lockLeftover": (root / ".lock").exists(),
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if validation["rc"] != 1 else 1
+    return 0 if validation["rc"] in (0, 2) else 1
 
 
 if __name__ == "__main__":

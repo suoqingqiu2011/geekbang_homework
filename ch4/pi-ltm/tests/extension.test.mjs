@@ -164,3 +164,75 @@ test("displayValue neutralizes backticks and newlines", () => {
 	assert.ok(!value.includes("\n"));
 	assert.ok(value.includes("\\u0060"));
 });
+
+test("memory command rejects show/delete without a key", async () => {
+	const dir = projectWithConfig({ enabled: true });
+	try {
+		await withCwd(dir, async () => {
+			const fake = fakePi();
+			piOkfMemory(fake.pi);
+			const command = fake.commands.find((entry) => entry.name === "memory").spec;
+			const notices = [];
+			const ctx = {
+				ui: {
+					notify(message, level) {
+						notices.push(`${level}:${message}`);
+					},
+				},
+			};
+			await command.handler("show", ctx);
+			await command.handler("delete", ctx);
+			assert.equal(notices.length, 2);
+			assert.match(notices[0], /Usage: \/memory show <key>/);
+			assert.match(notices[1], /Usage: \/memory delete <key>/);
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("brief and memory_write discourage file-path keys", async () => {
+	const project = {
+		exists: true,
+		bundle: "/tmp/project/.pi/ltm/okf",
+		records: 1,
+		keys: ["session-test-entry"],
+		totalKeys: 1,
+	};
+	const report = buildBrief({ ok: true, code: "OK", message: "", data: { scopes: { project } } }, 8000);
+	assert.match(report.text, /never use a file path or file name as the key/i);
+	const dir = projectWithConfig({ enabled: true });
+	try {
+		await withCwd(dir, () => {
+			const fake = fakePi();
+			piOkfMemory(fake.pi);
+			const tool = fake.tools.find((entry) => entry.name === "memory_write");
+			assert.match(tool.description, /path-like keys/i);
+			assert.match(tool.parameters.properties.key.description, /never a file path/i);
+			assert.ok(tool.promptGuidelines.some((line) => /never use a file path/i.test(line)));
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("memory_write and memory_update accept string or string array sources", async () => {
+	const dir = projectWithConfig({ enabled: true });
+	try {
+		await withCwd(dir, () => {
+			const fake = fakePi();
+			piOkfMemory(fake.pi);
+			for (const name of ["memory_write", "memory_update"]) {
+				const tool = fake.tools.find((entry) => entry.name === name);
+				const source = tool.parameters.properties.source;
+				assert.ok(Array.isArray(source.anyOf), `${name} source should be a union schema`);
+				assert.deepEqual(
+					source.anyOf.map((entry) => entry.type).sort(),
+					["array", "string"],
+				);
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

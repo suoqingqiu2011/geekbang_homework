@@ -1,2 +1,16 @@
 # 本地环境变量文件（含 API Key），禁止提交
 .env
+
+# Node 依赖与构建产物（由 npm install 还原）
+node_modules/
+
+# Python 缓存与测试产物
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 测试运行日志
+tests/.artifacts/
+
+# 会话启动时写入的注入摘要缓存（每次 session_start 重写）
+.pi/ltm/.index/last-brief.json

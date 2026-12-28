@@ -1,0 +1,57 @@
+---
+type: "Memory"
+title: "会话测试入口"
+description: "测试文件：`tests/auth/test_session.py`（已从 `tests/test_session.py` 迁移，旧入口已删除，`tests/auth/__init__.py` 提供包标记）"
+generated:
+  by: "process:pi-okf-memory"
+  at: "2026-12-28T03:22:50.345Z"
+id: "mem_42ca4b90"
+key: "session-test-entry"
+project: "/mnt/c/projet/homework/ch4/pi-ltm"
+projectId: "de897e867f77"
+sources:
+  -
+    resource: "tests/auth/test_session.py"
+  -
+    resource: "docs/测试说明.md"
+tags: ["memory", "testing", "e2e", "unittest", "kind:fact"]
+status: "deprecated"
+lifecycle: "deprecated"
+sourceFingerprints:
+  -
+    resource: "tests/auth/test_session.py"
+    sha256: "e529b1f5efbabe4ef937063a23a21db0943188e8dadb523c613da1983097f40f"
+    mtime: 1795064494
+    size: 5603
+  -
+    resource: "docs/测试说明.md"
+    sha256: "afffc2eb38ebc20876d128a3bd432d11935810d2c36fa74511753f8ee94ed64e"
+    mtime: 1795064503
+    size: 1185
+revision: 3
+supersedes:
+  -
+    revision: 1
+    at: "2026-12-27T08:44:23.522Z"
+    reason: "补回测试说明来源并重新生成来源指纹"
+  -
+    revision: 2
+    at: "2026-12-27T08:53:20.433Z"
+    reason: "确认迁移完成并记录新命令的实跑验证结果（5 tests OK）"
+---
+
+# Content
+
+- 测试文件：`tests/auth/test_session.py`（已从 `tests/test_session.py` 迁移，旧入口已删除，`tests/auth/__init__.py` 提供包标记）
+- 测试说明：`docs/测试说明.md` 已同步更新为新的模块路径与单用例命令
+- 运行命令：`python -m unittest tests.auth.test_session -v`（需在 `pi-ltm` 根目录执行）
+- 单用例示例：`python -m unittest tests.auth.test_session.LoginSessionTest.test_login_success_returns_token -v`
+- 覆盖用例：登录成功返回 token、错误密码 401、缺字段 400、无 token 访问 profile 401、带 token 访问 profile 200（共 5 个用例）
+- 前置条件：`login_demo` 位于 `../login_demo`（可用 `LOGIN_DEMO_ROOT` 覆盖），端口 3001 需空闲；`setUpModule()` 在缺少 `dist/server.js` 时先执行 `npm run build`，并轮询 `GET /health` 最多 25s
+- 运行产物：`tests/.artifacts/server.log`
+- 最近一次验证（2026-12-28）：`python -m unittest tests.auth.test_session -v` 通过，Ran 5 tests in 1.937s，OK；`tests/test_session.py` 已确认不存在。测试过程会在 Python 3.14 下打印 `HTTPError` 的 ResourceWarning（`request()` 未关闭错误响应），不影响结果
+
+# Citations
+
+[1] tests/auth/test_session.py
+[2] docs/测试说明.md

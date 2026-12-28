@@ -33,13 +33,18 @@ DEFAULTS = {
     },
     "lock": {"timeoutMs": 5000, "staleMs": 10000, "retries": 8},
     "gate": {"validateOnWrite": True, "rollbackOnInvalid": True},
+    "write": {"sourceConflict": "warn"},
 }
 
 
 KINDS = ("requirement", "fact", "inference", "evidence")
 LIFECYCLES = ("active", "expired", "deprecated")
+SCOPES = ("project", "global")
+READ_SCOPES = (*SCOPES, "all")
 _FINGERPRINT_MAX_BYTES = 2 * 1024 * 1024
 _INDEX_LINK = re.compile(r"^\s*[*-]\s+\[([^\]]*)\]\(([^)]+)\)(?:\s*-\s*(.*))?$")
+_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+_SOURCE_CONFLICT_MODES = ("off", "warn", "conflict")
 
 _SECRET_PREFIXES = (
     ("OpenAI-style key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
@@ -127,6 +132,15 @@ def _lifecycle_from_args(args: dict, fallback: str) -> tuple[str, str | None]:
 
 def _lifecycle_status(lifecycle: str) -> str:
     return STATUS_DEPRECATED if lifecycle == "deprecated" else STATUS_ACTIVE
+
+
+def _scope_from_args(
+    args: dict, allowed: tuple[str, ...] = SCOPES, default: str = "project"
+) -> tuple[str, str | None]:
+    raw = str(args.get("scope") or default).strip().lower()
+    if raw not in allowed:
+        return "", f"scope must be one of: {', '.join(allowed)}"
+    return raw, None
 
 
 def _resolve_source_file(root: Path, source: str) -> Path | None:
@@ -250,6 +264,11 @@ def _begin(plugin_root: Path, raw, cwd: str, config: dict) -> tuple[dict | None,
         return None, fail(error.code, error.message, error.data)
 
 
+def _same_project(record: dict, info: dict) -> bool:
+    ids = info.get("project_ids") or [info["project_id"]]
+    return record.get("project_id") in ids
+
+
 def _lock_opts(config: dict) -> dict:
     lock = config.get("lock", {})
     return {
@@ -260,6 +279,8 @@ def _lock_opts(config: dict) -> dict:
 
 
 def _scope_root(info: dict, scope: str, config: dict) -> Path:
+    if scope not in SCOPES:
+        raise LtmError("INVALID_ARGS", f"scope must be one of: {', '.join(SCOPES)}", {"scope": scope})
     raw = str(config.get("scopes", {}).get(scope, {}).get("root", ".pi/ltm"))
     if scope == "global" or raw.startswith("~"):
         return Path(os.path.expanduser(raw))
@@ -283,6 +304,58 @@ def _normalize_sources(value) -> list[str]:
     else:
         items = [str(value)]
     return [item.strip() for item in items if item and item.strip()]
+
+
+def _key_format_error(key: str) -> str:
+    if _KEY_PATTERN.match(key):
+        return ""
+    return (
+        "key must be a stable semantic identifier (letters, digits, '-' or '_', max 80 chars), "
+        "not a file path or file name"
+    )
+
+
+def _source_conflict_mode(config: dict) -> str:
+    section = config.get("write", {})
+    raw = str(section.get("sourceConflict", "warn")).strip().lower() if isinstance(section, dict) else "warn"
+    return raw if raw in _SOURCE_CONFLICT_MODES else "warn"
+
+
+def _file_sources(root: Path, sources: list[str]) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for source in sources:
+        path = _resolve_source_file(root, source)
+        if path is None or not path.is_file():
+            continue
+        resolved[str(path)] = source
+    return resolved
+
+
+def _source_overlap(
+    records: list[dict],
+    info: dict,
+    root: Path,
+    sources: list[str],
+    key: str,
+) -> dict | None:
+    wanted = _file_sources(root, sources)
+    if not wanted:
+        return None
+    active = [
+        item
+        for item in records
+        if _same_project(item, info)
+        and item.get("key") != key
+        and not _key_format_error(str(item.get("key") or ""))
+        and item.get("status") != STATUS_DEPRECATED
+        and item.get("lifecycle", "active") == "active"
+    ]
+    for item in active:
+        existing = _file_sources(root, [str(source) for source in item.get("sources", [])])
+        common = [wanted[path] for path in wanted if path in existing]
+        if common:
+            return {"record": item, "sources": common}
+    return None
 
 
 def _tags(value, fallback: list[str] | None, kind: str = "") -> list[str]:
@@ -466,7 +539,7 @@ def _gate(plugin_root: Path, bundle: Path, config: dict, target: Path, backup: b
     if not gate.get("validateOnWrite", True):
         return None
     result = okf_cli.validate(plugin_root, bundle, config)
-    if result["rc"] != 1:
+    if result["rc"] in (0, 2):
         return None
     if gate.get("rollbackOnInvalid", True):
         if backup is None:
@@ -487,14 +560,16 @@ def _candidates(records: list[dict], info: dict, rid: str, key: str) -> list[dic
     ]
     if rid:
         return [item for item in active if item["id"] == rid]
-    return [item for item in active if item["key"] == key and item["project_id"] == info["project_id"]]
+    return [item for item in active if item["key"] == key and _same_project(item, info)]
 
 
 def write(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
     info, guard = _begin(plugin_root, args.get("project"), cwd, config)
     if guard is not None:
         return guard
-    scope = str(args.get("scope") or "project")
+    scope, scope_error = _scope_from_args(args)
+    if scope_error:
+        return fail("INVALID_ARGS", scope_error)
     root = _scope_root(info, scope, config)
     bundle = root / "okf"
     key = str(args.get("key") or "").strip()
@@ -502,6 +577,13 @@ def write(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
     sources = _normalize_sources(args.get("source"))
     if not key:
         return fail("INVALID_ARGS", "key is required")
+    key_error = _key_format_error(key)
+    if key_error:
+        return fail(
+            "INVALID_ARGS",
+            key_error,
+            {"key": key, "hint": "use a stable semantic key; never use file paths or file names"},
+        )
     if not content:
         return fail("INVALID_ARGS", "content is required")
     if not sources:
@@ -534,7 +616,7 @@ def write(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
         same = [
             item
             for item in records
-            if item["project_id"] == info["project_id"]
+            if _same_project(item, info)
             and item["key"] == key
             and item["status"] != STATUS_DEPRECATED
             and item.get("lifecycle") != "deprecated"
@@ -546,6 +628,23 @@ def write(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
                 {"id": same[0]["id"], "path": same[0]["path"], "hint": "call memory_update with this id"},
             )
         previous = same[0] if same else None
+        conflict_mode = _source_conflict_mode(config)
+        overlap = None
+        if conflict_mode != "off":
+            overlap = _source_overlap(records, info, Path(info["path"]), sources, key)
+            if overlap is not None and conflict_mode == "conflict":
+                existing = overlap["record"]
+                return fail(
+                    "CONFLICT",
+                    f"source already referenced by memory record: {existing['key']}",
+                    {
+                        "id": existing["id"],
+                        "key": existing["key"],
+                        "path": existing["path"],
+                        "sources": overlap["sources"],
+                        "hint": "call memory_update with this id",
+                    },
+                )
         kind, kind_error = _kind_from_args(args, previous.get("kind", "") if previous else "")
         if kind_error:
             return fail("INVALID_ARGS", kind_error)
@@ -576,6 +675,12 @@ def write(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
             _load(plugin_root, root, config)
             return blocked
         warnings = _post_write(plugin_root, bundle, config, f"write memory {key}")
+        if overlap is not None and conflict_mode == "warn":
+            existing = overlap["record"]
+            warnings.append(
+                f"source already referenced by memory record {existing['key']} ({existing['id']}); "
+                "consider memory_update instead of a new key"
+            )
         _load(plugin_root, root, config)
 
     payload = {
@@ -594,24 +699,38 @@ def read(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
     info, guard = _begin(plugin_root, args.get("project"), cwd, config)
     if guard is not None:
         return guard
-    scope = str(args.get("scope") or "project")
+    scope, scope_error = _scope_from_args(args, READ_SCOPES, default="all")
+    if scope_error:
+        return fail("INVALID_ARGS", scope_error)
     key = str(args.get("key") or "").strip()
     query = str(args.get("query") or "").strip().lower()
-    limit = int(args.get("limit") or 10)
+    raw_limit = args.get("limit")
+    if raw_limit is None or raw_limit == "":
+        limit = 10
+    elif isinstance(raw_limit, bool):
+        return fail("INVALID_ARGS", "limit must be a positive integer")
+    else:
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            return fail("INVALID_ARGS", "limit must be a positive integer")
+        if limit < 1:
+            return fail("INVALID_ARGS", "limit must be a positive integer")
     include_expired = bool(args.get("includeExpired"))
     verify_sources = args.get("verifySources") is not False
-    roots: list[Path] = []
+    roots: list[tuple[str, Path]] = []
     if scope in ("project", "all"):
-        roots.append(_scope_root(info, "project", config))
+        roots.append(("project", _scope_root(info, "project", config)))
     if scope in ("global", "all"):
-        roots.append(_scope_root(info, "global", config))
+        roots.append(("global", _scope_root(info, "global", config)))
 
     items: list[dict] = []
+    seen_keys: set[str] = set()
 
-    def collect(records: list[dict]) -> list[dict]:
+    def collect(records: list[dict], root_scope: str) -> list[dict]:
         collected = []
         for record in records:
-            if scope != "global" and record["project_id"] != info["project_id"]:
+            if root_scope == "project" and not _same_project(record, info):
                 continue
             if record.get("lifecycle") == "expired" and not include_expired:
                 continue
@@ -633,7 +752,7 @@ def read(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
             collected.append(item)
         return collected
 
-    for root in roots:
+    for root_scope, root in roots:
         bundle = root / "okf"
         if not bundle.is_dir():
             continue
@@ -662,11 +781,14 @@ def read(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
         if records is None:
             with file_lock(root / ".lock", **_lock_opts(config)):
                 records = _load(plugin_root, root, config)
-        root_items = collect(records)
+        root_items = collect(records, root_scope)
         if used_index and not root_items:
             with file_lock(root / ".lock", **_lock_opts(config)):
                 records = _load(plugin_root, root, config)
-            root_items = collect(records)
+            root_items = collect(records, root_scope)
+        if root_scope == "global" and scope == "all":
+            root_items = [item for item in root_items if item["key"] not in seen_keys]
+        seen_keys.update(item["key"] for item in root_items)
         items.extend(root_items)
 
     items = items[:limit]
@@ -689,7 +811,9 @@ def update(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
     info, guard = _begin(plugin_root, args.get("project"), cwd, config)
     if guard is not None:
         return guard
-    scope = str(args.get("scope") or "project")
+    scope, scope_error = _scope_from_args(args)
+    if scope_error:
+        return fail("INVALID_ARGS", scope_error)
     root = _scope_root(info, scope, config)
     bundle = root / "okf"
     rid = str(args.get("id") or "").strip()
@@ -709,6 +833,17 @@ def update(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
                 {"ids": [item["id"] for item in candidates]},
             )
         current = candidates[0]
+        key_error = _key_format_error(str(current.get("key") or ""))
+        if key_error:
+            return fail(
+                "INVALID_ARGS",
+                f"existing record key is not a valid semantic key: {current['key']}",
+                {
+                    "id": current["id"],
+                    "key": current["key"],
+                    "hint": "delete this legacy record and recreate it with a stable semantic key",
+                },
+            )
         record = dict(current)
         kind, kind_error = _kind_from_args(args, current.get("kind", ""))
         if kind_error:
@@ -717,7 +852,10 @@ def update(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
         if lifecycle_error:
             return fail("INVALID_ARGS", lifecycle_error)
         if args.get("content") is not None:
-            record["content"] = str(args["content"]).strip()
+            content = str(args["content"]).strip()
+            if not content:
+                return fail("INVALID_ARGS", "content must not be empty")
+            record["content"] = content
         if args.get("source") is not None:
             record["sources"] = _normalize_sources(args["source"])
         if args.get("title") is not None:
@@ -795,7 +933,9 @@ def delete(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
     info, guard = _begin(plugin_root, args.get("project"), cwd, config)
     if guard is not None:
         return guard
-    scope = str(args.get("scope") or "project")
+    scope, scope_error = _scope_from_args(args)
+    if scope_error:
+        return fail("INVALID_ARGS", scope_error)
     root = _scope_root(info, scope, config)
     bundle = root / "okf"
     rid = str(args.get("id") or "").strip()
@@ -834,6 +974,10 @@ def delete(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
             trash = bundle / "trash"
             trash.mkdir(parents=True, exist_ok=True)
             destination = trash / f"{target.name}.orig"
+            counter = 1
+            while destination.exists():
+                destination = trash / f"{target.stem}.{counter}{target.suffix}.orig"
+                counter += 1
             os.replace(target, destination)
             result_path = str(destination)
             mode = "trash"
@@ -867,7 +1011,7 @@ def warm(plugin_root: Path, cwd: str, args: dict, config: dict) -> dict:
         with file_lock(root / ".lock", **_lock_opts(config)):
             records = _load(plugin_root, root, config)
         active = [item for item in records if item.get("lifecycle") != "expired"]
-        keys = [item["key"] for item in active]
+        keys = [item["key"] for item in active if not _key_format_error(str(item.get("key") or ""))]
         summary[scope] = {
             "records": len(records),
             "activeRecords": len(active),

@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "builtAt": "2026-11-19T05:31:07.300Z",
+  "builtAt": "2026-12-28T06:11:41.990Z",
   "entries": {
     "core-test-entry-52175d84.md": {
-      "mtime": 1795062416.677694,
-      "size": 576,
+      "mtime": 1798438300.1956067,
+      "size": 1163,
       "record": {
         "id": "mem_52175d84",
         "key": "core-test-entry",
@@ -21,10 +21,37 @@
           "unittest",
           "pi-ltm"
         ],
+        "kind": "",
         "status": "stable",
-        "revision": 3,
+        "lifecycle": "active",
+        "source_fingerprints": [
+          {
+            "resource": "tests/test_memory.py",
+            "sha256": "07d09594336ba0eba396dd1a243208cc2df3ad5d7fcfed0b7a8f47234460bf8e",
+            "mtime": 1798436598,
+            "size": 31987
+          }
+        ],
+        "supersedes": [
+          {
+            "revision": 3,
+            "at": "2026-11-19T04:26:56.677Z",
+            "reason": "重新生成来源指纹，与当前实现对齐"
+          },
+          {
+            "revision": 4,
+            "at": "2026-12-27T07:53:41.495Z",
+            "reason": "测试用例由 34 增至 40，重新生成来源指纹"
+          },
+          {
+            "revision": 5,
+            "at": "2026-12-27T09:50:03.235Z",
+            "reason": "同步 tests/test_memory.py 指纹（测试用例已增至 46）"
+          }
+        ],
+        "revision": 6,
         "generated_by": "process:pi-okf-memory",
-        "generated_at": "2026-11-19T04:26:56.677Z",
+        "generated_at": "2026-12-28T06:11:40.192Z",
         "content": "- 测试文件：`tests/test_memory.py`\n- 运行命令：`python -m unittest tests.test_memory -v`",
         "frontmatter": {
           "type": "Memory",
@@ -32,7 +59,7 @@
           "description": "测试文件：`tests/test_memory.py`",
           "generated": {
             "by": "process:pi-okf-memory",
-            "at": "2026-11-19T04:26:56.677Z"
+            "at": "2026-12-28T06:11:40.192Z"
           },
           "id": "mem_52175d84",
           "key": "core-test-entry",
@@ -50,63 +77,136 @@
             "pi-ltm"
           ],
           "status": "stable",
-          "revision": 3
+          "revision": 6,
+          "lifecycle": "active",
+          "sourceFingerprints": [
+            {
+              "resource": "tests/test_memory.py",
+              "sha256": "07d09594336ba0eba396dd1a243208cc2df3ad5d7fcfed0b7a8f47234460bf8e",
+              "mtime": 1798436598,
+              "size": 31987
+            }
+          ],
+          "supersedes": [
+            {
+              "revision": 3,
+              "at": "2026-11-19T04:26:56.677Z",
+              "reason": "重新生成来源指纹，与当前实现对齐"
+            },
+            {
+              "revision": 4,
+              "at": "2026-12-27T07:53:41.495Z",
+              "reason": "测试用例由 34 增至 40，重新生成来源指纹"
+            },
+            {
+              "revision": 5,
+              "at": "2026-12-27T09:50:03.235Z",
+              "reason": "同步 tests/test_memory.py 指纹（测试用例已增至 46）"
+            }
+          ]
         }
       }
     },
-    "session-test-entry-06dbced0.md": {
-      "mtime": 1795066266.7509186,
-      "size": 997,
+    "session-test-entry-28c68e30.md": {
+      "mtime": 1798438298.0730345,
+      "size": 1221,
       "record": {
-        "id": "mem_06dbced0",
+        "id": "mem_28c68e30",
         "key": "session-test-entry",
         "title": "会话测试入口",
         "description": "测试文件：`tests/auth/test_session.py`",
         "project": "C:\\projet\\homework\\ch4\\pi-ltm",
         "project_id": "300a6590f1bc",
         "sources": [
-          "tests/auth/test_session.py"
+          "tests/auth/test_session.py",
+          "docs/测试说明.md"
         ],
         "tags": [
           "memory",
-          "testing",
-          "e2e",
-          "login_demo",
+          "tests",
+          "session",
           "unittest",
-          "migrated"
+          "kind:fact"
         ],
+        "kind": "fact",
         "status": "stable",
-        "revision": 5,
+        "lifecycle": "active",
+        "source_fingerprints": [
+          {
+            "resource": "tests/auth/test_session.py",
+            "sha256": "e529b1f5efbabe4ef937063a23a21db0943188e8dadb523c613da1983097f40f",
+            "mtime": 1795064494,
+            "size": 5603
+          },
+          {
+            "resource": "docs/测试说明.md",
+            "sha256": "624289d1f53c44643398cb30d14c4410f50b0c66d45136e497b89566e484e91e",
+            "mtime": 1798437673,
+            "size": 1561
+          }
+        ],
+        "supersedes": [
+          {
+            "revision": 1,
+            "at": "2026-12-28T06:02:56.542Z",
+            "reason": "补回 docs/测试说明.md 来源，与测试说明同步"
+          }
+        ],
+        "revision": 2,
         "generated_by": "process:pi-okf-memory",
-        "generated_at": "2026-11-19T05:31:06.751Z",
-        "content": "- 测试文件：`tests/auth/test_session.py`\n- 运行命令：`python -m unittest tests.auth.test_session -v`\n- 已核对：入口位于 `tests/auth/`（`tests/auth/__init__.py` 为包标记），需在 `pi-ltm` 根目录运行；`find_plugin_root()` 会向上定位项目根，故位于子目录仍能解析路径\n- 实测：2026-11-19 运行 `Ran 5 tests in 0.886s` → `OK`\n- 前置条件：`login_demo` 在 `../login_demo`（`LOGIN_DEMO_ROOT` 可覆盖），端口 3001 空闲",
+        "generated_at": "2026-12-28T06:11:38.071Z",
+        "content": "- 测试文件：`tests/auth/test_session.py`\n- 运行命令：`python -m unittest tests.auth.test_session -v`（在 `pi-ltm` 项目根目录执行）",
         "frontmatter": {
           "type": "Memory",
           "title": "会话测试入口",
           "description": "测试文件：`tests/auth/test_session.py`",
           "generated": {
             "by": "process:pi-okf-memory",
-            "at": "2026-11-19T05:31:06.751Z"
+            "at": "2026-12-28T06:11:38.071Z"
           },
-          "id": "mem_06dbced0",
+          "id": "mem_28c68e30",
           "key": "session-test-entry",
           "project": "C:\\projet\\homework\\ch4\\pi-ltm",
           "projectId": "300a6590f1bc",
           "sources": [
             {
               "resource": "tests/auth/test_session.py"
+            },
+            {
+              "resource": "docs/测试说明.md"
             }
           ],
           "tags": [
             "memory",
-            "testing",
-            "e2e",
-            "login_demo",
+            "tests",
+            "session",
             "unittest",
-            "migrated"
+            "kind:fact"
           ],
           "status": "stable",
-          "revision": 5
+          "lifecycle": "active",
+          "sourceFingerprints": [
+            {
+              "resource": "tests/auth/test_session.py",
+              "sha256": "e529b1f5efbabe4ef937063a23a21db0943188e8dadb523c613da1983097f40f",
+              "mtime": 1795064494,
+              "size": 5603
+            },
+            {
+              "resource": "docs/测试说明.md",
+              "sha256": "624289d1f53c44643398cb30d14c4410f50b0c66d45136e497b89566e484e91e",
+              "mtime": 1798437673,
+              "size": 1561
+            }
+          ],
+          "revision": 2,
+          "supersedes": [
+            {
+              "revision": 1,
+              "at": "2026-12-28T06:02:56.542Z",
+              "reason": "补回 docs/测试说明.md 来源，与测试说明同步"
+            }
+          ]
         }
       }
     }

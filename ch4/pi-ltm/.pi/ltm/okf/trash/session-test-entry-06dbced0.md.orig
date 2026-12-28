@@ -1,0 +1,50 @@
+---
+type: "Memory"
+title: "会话测试入口"
+description: "测试文件：`tests/auth/test_session.py`"
+generated:
+  by: "process:pi-okf-memory"
+  at: "2026-12-27T08:32:51.616Z"
+id: "mem_06dbced0"
+key: "session-test-entry"
+project: "C:\\projet\\homework\\ch4\\pi-ltm"
+projectId: "300a6590f1bc"
+sources:
+  -
+    resource: "tests/auth/test_session.py"
+  -
+    resource: "docs/测试说明.md"
+tags: ["memory", "testing", "e2e", "login_demo", "unittest", "migrated"]
+status: "deprecated"
+revision: 6
+lifecycle: "deprecated"
+sourceFingerprints:
+  -
+    resource: "tests/auth/test_session.py"
+    sha256: "e529b1f5efbabe4ef937063a23a21db0943188e8dadb523c613da1983097f40f"
+    mtime: 1795064494
+    size: 5603
+  -
+    resource: "docs/测试说明.md"
+    sha256: "afffc2eb38ebc20876d128a3bd432d11935810d2c36fa74511753f8ee94ed64e"
+    mtime: 1795064503
+    size: 1185
+supersedes:
+  -
+    revision: 5
+    at: "2026-11-19T05:31:06.751Z"
+    reason: "补回测试说明来源并重新生成来源指纹"
+---
+
+# Content
+
+- 测试文件：`tests/auth/test_session.py`
+- 运行命令：`python -m unittest tests.auth.test_session -v`
+- 已核对：入口位于 `tests/auth/`（`tests/auth/__init__.py` 为包标记），需在 `pi-ltm` 根目录运行；`find_plugin_root()` 会向上定位项目根，故位于子目录仍能解析路径
+- 实测：2026-11-19 运行 `Ran 5 tests in 0.886s` → `OK`
+- 前置条件：`login_demo` 在 `../login_demo`（`LOGIN_DEMO_ROOT` 可覆盖），端口 3001 空闲
+
+# Citations
+
+[1] tests/auth/test_session.py
+[2] docs/测试说明.md

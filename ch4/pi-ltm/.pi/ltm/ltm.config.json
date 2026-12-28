@@ -9,10 +9,11 @@
   "session": {
     "injectOnSessionStart": true,
     "warmIndexOnSessionStart": true,
-    "briefMaxChars": 1200,
+    "briefMaxChars": 1400,
     "maxKeysPerScope": 20
   },
   "lock": { "timeoutMs": 5000, "staleMs": 10000, "retries": 8 },
   "gate": { "validateOnWrite": true, "rollbackOnInvalid": true },
+  "write": { "sourceConflict": "conflict" },
   "rpcTimeoutMs": 20000
 }

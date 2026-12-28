@@ -1,0 +1,66 @@
+---
+type: "Memory"
+title: "会话测试入口"
+description: "会话测试（登录会话端到端）"
+generated:
+  by: "process:pi-okf-memory"
+  at: "2026-12-28T05:49:02.886Z"
+id: "mem_6d801856"
+key: "session-test-entry"
+project: "C:\\projet\\homework\\ch4\\pi-ltm"
+projectId: "300a6590f1bc"
+sources:
+  -
+    resource: "tests/auth/test_session.py"
+  -
+    resource: "docs/测试说明.md"
+tags: ["memory", "testing", "session", "unittest", "kind:fact"]
+status: "deprecated"
+lifecycle: "deprecated"
+sourceFingerprints:
+  -
+    resource: "tests/auth/test_session.py"
+    sha256: "e529b1f5efbabe4ef937063a23a21db0943188e8dadb523c613da1983097f40f"
+    mtime: 1795064494
+    size: 5603
+  -
+    resource: "docs/测试说明.md"
+    sha256: "afffc2eb38ebc20876d128a3bd432d11935810d2c36fa74511753f8ee94ed64e"
+    mtime: 1795064503
+    size: 1185
+revision: 1
+---
+
+# Content
+
+# 会话测试（登录会话端到端）
+
+## 测试路径
+- `tests/auth/test_session.py`（会话测试已从旧的 `tests/test_session.py` 迁移到此，旧入口已删除）
+- 包标记：`tests/auth/__init__.py`，模块路径 `tests.auth.test_session`
+
+## 运行命令
+- 全量：`python -m unittest tests.auth.test_session -v`
+- 单用例：`python -m unittest tests.auth.test_session.LoginSessionTest.test_login_success_returns_token -v`
+- 工作目录必须是 `pi-ltm` 项目根
+
+## 前置条件
+- `login_demo` 位于 `../login_demo`，可用环境变量 `LOGIN_DEMO_ROOT` 覆盖
+- `login_demo` 已执行 `npm install`；`dist/server.js` 缺失时自动 `npm run build`
+- 端口 3001 需空闲；测试自行拉起并回收 `node dist/server.js`，端口被占用时 `setUpModule` 抛 `SkipTest`
+- 服务就绪探测：`GET /health` 返回 `{"ok": true}`，超时 25s
+
+## 覆盖范围（LoginSessionTest，5 个用例）
+1. `test_login_success_returns_token`：登录成功返回 `demo-token.` 前缀令牌，用户 `u_1001` / `member`
+2. `test_login_wrong_password_rejected`：密码错误返回 401 `Invalid password`
+3. `test_login_missing_fields_rejected`：缺少字段返回 400
+4. `test_profile_without_token_rejected`：无令牌访问 `/api/profile` 返回 401 `Missing bearer token`
+5. `test_profile_with_token_succeeds`：携带令牌访问 `/api/profile` 返回 200，`currentUser.userId` 为 `u_1002` / `admin`
+
+## 现场文件
+- 失败时服务端输出保存在 `tests/.artifacts/server.log`（测试运行时自动创建，本地临时产物，勿提交）
+
+# Citations
+
+[1] tests/auth/test_session.py
+[2] docs/测试说明.md

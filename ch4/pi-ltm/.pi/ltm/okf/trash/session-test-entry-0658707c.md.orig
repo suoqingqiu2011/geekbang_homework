@@ -1,0 +1,53 @@
+---
+type: "Memory"
+title: "会话测试入口与运行命令"
+description: "测试文件：`tests/auth/test_session.py`（会话测试已从 `tests/test_session.py` 迁移到此，旧入口已删除，`tests/auth/__init__.py` 提供包标记）"
+generated:
+  by: "process:pi-okf-memory"
+  at: "2026-12-28T06:02:28.548Z"
+id: "mem_0658707c"
+key: "session-test-entry"
+project: "C:\\projet\\homework\\ch4\\pi-ltm"
+projectId: "300a6590f1bc"
+sources:
+  -
+    resource: "tests/auth/test_session.py"
+  -
+    resource: "docs/测试说明.md"
+tags: ["memory", "tests", "session", "unittest", "kind:fact"]
+status: "deprecated"
+lifecycle: "deprecated"
+sourceFingerprints:
+  -
+    resource: "tests/auth/test_session.py"
+    sha256: "e529b1f5efbabe4ef937063a23a21db0943188e8dadb523c613da1983097f40f"
+    mtime: 1795064494
+    size: 5603
+  -
+    resource: "docs/测试说明.md"
+    sha256: "624289d1f53c44643398cb30d14c4410f50b0c66d45136e497b89566e484e91e"
+    mtime: 1798437673
+    size: 1561
+revision: 2
+supersedes:
+  -
+    revision: 1
+    at: "2026-12-28T05:50:58.473Z"
+    reason: "迁移后补记实际运行结果，并同步已更新的 docs/测试说明.md 来源指纹"
+---
+
+# Content
+
+- 测试文件：`tests/auth/test_session.py`（会话测试已从 `tests/test_session.py` 迁移到此，旧入口已删除，`tests/auth/__init__.py` 提供包标记）
+- 运行命令：`python -m unittest tests.auth.test_session -v`（工作目录：`pi-ltm` 项目根）
+- 单用例：`python -m unittest tests.auth.test_session.LoginSessionTest.test_login_success_returns_token -v`
+- 覆盖范围：登录成功/密码错误/缺字段/无令牌访问 profile/带令牌访问 profile 共 5 个用例
+- 最近一次实际运行：迁移后在 `pi-ltm` 根执行新命令，`Ran 5 tests in 1.943s` / `OK`（5 个用例全部通过）
+- 运行提示：`test_login_wrong_password_rejected`、`test_login_missing_fields_rejected` 会打印 Python 3.14 的 `ResourceWarning`（`HTTPError` 隐式清理），不影响通过
+- 前置条件：`login_demo` 位于 `../login_demo`（可用 `LOGIN_DEMO_ROOT` 覆盖），已 `npm install`，`dist/server.js` 缺失时自动 `npm run build`，端口 3001 需空闲
+- 失败日志：`tests/.artifacts/server.log`（本地临时产物，勿提交）
+
+# Citations
+
+[1] tests/auth/test_session.py
+[2] docs/测试说明.md

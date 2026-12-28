@@ -66,7 +66,7 @@ rag/
 
 > **解释器约定**：本工程始终使用 `rag/.venv` 中的 Python 3.12，不使用系统 Python。本文档所有命令都显式写出虚拟环境解释器：
 > - PowerShell：`.\.venv\Scripts\python.exe ...`；pip 写作 `.\.venv\Scripts\python.exe -m pip ...`
-> - Git Bash / MINGW64：`.venv/Scripts/python.exe ...`；pip 写作 `.venv/Scripts/python.exe -m pip ...`
+> - Git Bash / MINGW64：`.venv/bin/python ...`；pip 写作 `.venv/bin/python -m pip ...`
 >
 > 若已按 §2.2「创建虚拟环境」激活虚拟环境，命令开头的解释器路径可简写为 `python` / `pip`，两者指向同一个解释器。
 
@@ -108,7 +108,7 @@ Git Bash / MINGW64（与上面 PowerShell 版本逐行对应）：
 ```bash
 cd /c/projet/homework/ch4/rag
 py -3.12 -m venv .venv
-source .venv/Scripts/activate
+source .venv/bin/activate
 python --version
 ```
 
@@ -155,7 +155,7 @@ PowerShell：
 
 Git Bash / MINGW64：
 ```bash
-.venv/Scripts/python.exe -m pip config list
+.venv/bin/python.exe -m pip config list
 ```
 
 > 对应关系：仅解释器路径由 `.\` 改为 `/`，`-m pip config list` 参数完全一致。
@@ -186,13 +186,13 @@ PowerShell：
 Git Bash / MINGW64（与上面 PowerShell 版本功能等效）：
 
 ```bash
-.venv/Scripts/python.exe scripts/check_env.py
+.venv/bin/python scripts/check_env.py
 ```
 
 | 环境 | 等价命令 | 参数说明 |
 |---|---|---|
 | PowerShell | `.\.venv\Scripts\python.exe scripts\check_env.py` | 显式指定 `.venv` 解释器，无需激活 |
-| Git Bash | `.venv/Scripts/python.exe scripts/check_env.py` | 同上，仅路径分隔符不同 |
+| Git Bash | `.venv/bin/python scripts/check_env.py` | 同上，仅路径分隔符不同 |
 
 全部通过时末行为：
 
@@ -217,10 +217,10 @@ PowerShell：
 
 Git Bash / MINGW64：
 ```bash
-.venv/Scripts/python.exe -m pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
-> 对应关系：`-m pip install -r requirements.txt` 参数一致；仅解释器入口不同（`.\.venv\Scripts\python.exe` ↔ `.venv/Scripts/python.exe`）。
+> 对应关系：`-m pip install -r requirements.txt` 参数一致；仅解释器入口不同（`.\.venv\Scripts\python.exe` ↔ `.venv/bin/python`）。
 
 本工程锁定的版本组合（已实测可解析）：
 
@@ -242,7 +242,7 @@ PowerShell：
 
 Git Bash / MINGW64：
 ```bash
-.venv/Scripts/python.exe -c "import llama_index.core, bm25s, jieba; print('core', llama_index.core.__version__)"
+.venv/bin/python -c "import llama_index.core, bm25s, jieba; print('core', llama_index.core.__version__)"
 ```
 
 > 对应关系：`-c` 后的 Python 代码整体用双引号包裹，两个 shell 都按字面量传给解释器；仅解释器路径不同。
@@ -256,7 +256,7 @@ PowerShell：
 
 Git Bash / MINGW64：
 ```bash
-.venv/Scripts/python.exe -m pip install -r requirements-local-embed.txt
+.venv/bin/python -m pip install -r requirements-local-embed.txt
 ```
 
 > 对应关系：`-m pip install -r requirements-local-embed.txt` 参数一致，仅解释器路径不同。
@@ -274,7 +274,7 @@ PowerShell：
 
 Git Bash / MINGW64：
 ```bash
-.venv/Scripts/python.exe scripts/check_env.py
+.venv/bin/python scripts/check_env.py
 ```
 
 > 对应关系：脚本参数 `scripts/check_env.py` 相同；PowerShell 用反斜杠、Bash 用正斜杠。
@@ -309,7 +309,7 @@ PowerShell：
 
 Git Bash / MINGW64：
 ```bash
-.venv/Scripts/python.exe -m pip install pytest
+.venv/bin/python -m pip install pytest
 ```
 
 > 对应关系：`-m pip install pytest` 参数一致，仅解释器路径不同。
@@ -329,7 +329,7 @@ PowerShell：
 
 Git Bash / MINGW64：
 ```bash
-.venv/Scripts/python.exe -m pip install --dry-run -r requirements.txt
+.venv/bin/python -m pip install --dry-run -r requirements.txt
 ```
 
 > 对应关系：`--dry-run` 只解析不安装，`-r requirements.txt` 指定待检查的依赖清单；两个 shell 参数一致。

@@ -1,0 +1,36 @@
+---
+type: "Memory"
+title: "会话测试入口"
+description: "测试文件：`tests/auth/test_session.py`（std 库 unittest 端到端登录会话测试，位于 `pi-ltm` 项目根下的 `tests/auth/` 包）"
+generated:
+  by: "process:pi-okf-memory"
+  at: "2026-12-28T03:45:31.939Z"
+id: "mem_720a55c2"
+key: "session-test-entry"
+project: "C:\\projet\\homework\\ch4\\pi-ltm"
+projectId: "300a6590f1bc"
+sources:
+  -
+    resource: "tests/auth/test_session.py"
+tags: ["memory", "testing", "session", "unittest", "kind:fact"]
+status: "deprecated"
+lifecycle: "deprecated"
+sourceFingerprints:
+  -
+    resource: "tests/auth/test_session.py"
+    sha256: "e529b1f5efbabe4ef937063a23a21db0943188e8dadb523c613da1983097f40f"
+    mtime: 1795064494
+    size: 5603
+revision: 1
+---
+
+# Content
+
+- 测试文件：`tests/auth/test_session.py`（std 库 unittest 端到端登录会话测试，位于 `pi-ltm` 项目根下的 `tests/auth/` 包）
+- 运行命令：`python -m unittest tests.auth.test_session -v`（需在 `pi-ltm` 根目录执行）
+- 单用例示例：`python -m unittest tests.auth.test_session.LoginSessionTest.test_login_success_returns_token -v`
+- 依赖环境：`LOGIN_DEMO_ROOT`（默认 `../login_demo`），端口 127.0.0.1:3001，服务日志输出到 `tests/.artifacts/server.log`
+
+# Citations
+
+[1] tests/auth/test_session.py

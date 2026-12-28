@@ -45,7 +45,7 @@ pi 每次新会话从零开始，Agent 无法复用已确认的项目知识。�
 |---|---|
 | OKF | Open Knowledge Format，Markdown 目录树 + YAML frontmatter 的知识格式，`type` 为唯一必填字段 |
 | Bundle | OKF 知识包，含 `index.md`（目录）、`log.md`（变更日志）与 concept 文档 |
-| Concept | 一条记忆记录，即 `okf/memory/<slug>-<id8>.md` 一个文件 |
+| Concept | 一条记忆记录，即 `okf/<slug>-<id8>.md` 一个文件（位于 bundle 根目录） |
 | 真源 | 写入与读取的权威数据，即 OKF Markdown 文件本身 |
 | 索引缓存 | 由真源可重建的 JSON 索引（`.index/memory-index.json`），非权威数据 |
 | project | 归一化后的项目根绝对路径（内部统一 POSIX 语义） |
@@ -71,8 +71,8 @@ pi 每次新会话从零开始，Agent 无法复用已确认的项目知识。�
 └──────────────────────────┬──────────────────────────────────┘
                            │ {"op","cwd","args"} → {"ok","code","message","data"}
 ┌──────────────────────────▼──────────────────────────────────┐
-│ L3  pi_ltm/cli.py      RPC 入口，分发 + 异常转错误码           │
-│ L3  pi_ltm/memory.py   四动作编排：write/read/update/delete   │
+│ L3  ltm_core/cli.py      RPC 入口，分发 + 异常转错误码           │
+│ L3  ltm_core/memory.py   四动作编排：write/read/update/delete   │
 │                         + warm/status                        │
 └──────┬───────────────┬───────────────┬──────────────────────┘
        │               │               │
@@ -101,13 +101,13 @@ pi 每次新会话从零开始，Agent 无法复用已确认的项目知识。�
 | 层 | 模块 | 职责 | 依赖 |
 |---|---|---|---|
 | L0 | `pi-okf`（npm） | OKF v0.2 解析、合规校验、index/log 生成 | — |
-| L1 | `pi_ltm/okf_cli.py` | 唯一 OKF 边界，封装 `init/validate/index/capture/inspect` 子进程调用 | pi-okf |
-| L1 | `pi_ltm/concept.py` | frontmatter 文本发射、原子写、正文切分与提取 | 标准库 |
-| L2 | `pi_ltm/project.py` | 路径归一化、WSL/Windows 双向映射、projectId、**路径白名单** | 标准库 |
-| L2 | `pi_ltm/lock.py` | O_EXCL 锁文件、指数退避重试、陈旧锁抢占 | 标准库 |
-| L2 | `pi_ltm/cache.py` | JSON 索引缓存，mtime+size 增量校验，可重建 | 标准库 |
-| L3 | `pi_ltm/memory.py` | write / read / update / delete / warm / status 业务编排 | L1+L2 |
-| L3 | `pi_ltm/cli.py` | RPC 入口：JSON 解析、op 分发、异常 → 错误码 | L3 |
+| L1 | `ltm_core/okf_cli.py` | 唯一 OKF 边界，封装 `init/validate/index/capture/inspect` 子进程调用 | pi-okf |
+| L1 | `ltm_core/concept.py` | frontmatter 文本发射、原子写、正文切分与提取 | 标准库 |
+| L2 | `ltm_core/project.py` | 路径归一化、WSL/Windows 双向映射、projectId、**路径白名单** | 标准库 |
+| L2 | `ltm_core/lock.py` | O_EXCL 锁文件、指数退避重试、陈旧锁抢占 | 标准库 |
+| L2 | `ltm_core/cache.py` | JSON 索引缓存，mtime+size 增量校验，可重建 | 标准库 + L1 concept |
+| L3 | `ltm_core/memory.py` | write / read / update / delete / warm / status 业务编排 | L1+L2 |
+| L3 | `ltm_core/cli.py` | RPC 入口：JSON 解析、op 分发、异常 → 错误码 | L3 |
 | L4 | `src/extension.ts` | 注册 4 工具 + `/memory` 命令 + 启动注入 | L3（RPC） |
 | L5 | `ops/export.py` `ops/verify.py` | 批量导出、全量校验与索引重建（离线运维） | L3 |
 
@@ -138,13 +138,13 @@ pi 每次新会话从零开始，Agent 无法复用已确认的项目知识。�
 
 **关键行为**：
 
-- `callPython(op, args, signal)`：spawn `python3 -m pi_ltm.cli`，`cwd=插件根`，注入 `PYTHONPATH`，stdin 写 JSON、stdout 收 JSON；超时（默认 20s，`PI_LTM_TIMEOUT` 可调）或 `signal` 中止时 kill 子进程；
+- `callPython(op, args, signal)`：spawn `python -m ltm_core.cli`（win32 默认 `python`，其余默认 `python3`，可用 `PI_LTM_PYTHON` 覆盖），`cwd=插件根`，注入 `PYTHONPATH`，stdin 写 JSON、stdout 收 JSON；超时（默认 20s，`PI_LTM_TIMEOUT` 可调）或 `signal` 中止时 kill 子进程；
 - 四个工具均定义 `promptGuidelines`（工具级使用规则，进入工具快照）；
 - `session_start`：执行 `warm` 预热索引并生成 `memoryBrief`；
 - `before_agent_start`：当 `session.injectOnSessionStart !== false` 时，将 `memoryBrief`（**仅目录摘要与规则，不含记忆正文**）追加到系统提示；
 - **禁止 `process.chdir`**（不得污染 pi 进程工作目录），cwd 一律经 RPC 参数传递。
 
-### 3.2 `pi_ltm/cli.py`（L3 RPC 入口）
+### 3.2 `ltm_core/cli.py`（L3 RPC 入口）
 
 **职责**：读 stdin JSON → 按 `op` 分发 → 捕获异常转错误码 → stdout 输出统一信封。
 
@@ -154,27 +154,27 @@ pi 每次新会话从零开始，Agent 无法复用已确认的项目知识。�
 
 **异常映射**：`LtmError → 其 code`；`TimeoutError → LOCK_TIMEOUT`；其余 `Exception → INTERNAL`。
 
-### 3.3 `pi_ltm/memory.py`（L3 业务层）
+### 3.3 `ltm_core/memory.py`（L3 业务层）
 
 **职责**：四动作 + `warm` + `status` 的编排；配置加载与合并；写入门禁与回滚。
 
 **公共流程骨架**（所有动作共用）：
 
 1. `_resolve()`：归一化 project 并过路径白名单（越界抛 `PATH_FORBIDDEN`）；
-2. `_scope_root()`：解析作用域根目录（项目 `.pi/ltm` / 全局 `~/.pi/ltm`）；
+2. `_scope_from_args()` / `_scope_root()`：校验 `scope` 枚举（写/改/删允许 `project|global`，读允许 `project|global|all`，非法返回 `INVALID_ARGS`）并解析作用域根目录（项目 `.pi/ltm` / 全局 `~/.pi/ltm`）；
 3. `file_lock(root/.lock)`：取跨进程锁（含进程内串行语义）；
 4. `_load()`：经缓存读取全部记录；
 5. 业务动作 → 原子写 → `_gate()` 校验门禁（失败回滚）→ `_post_write()` 同步 index/log；
 6. 释放锁 → 返回统一信封。
 
-**write**：`key/content/source` 必填；同 project+key 已存在且未 `overwrite` → `CONFLICT`（附既有 id）；新记录生成 `id=mem_<8hex>`、`revision=1`。
-**read**：支持 `key` 精确 / `query` 子串（大小写不敏感）/ `scope`（project/global/all）/ `limit`；返回条目含 `path` 与 `exists`（核对文件是否存在）；空结果 `NOT_FOUND`。
-**update**：`id` 或 `key` 定位；0 条 `NOT_FOUND`、多条 `AMBIGUOUS`（返回候选 id 列表）；更新内容/来源/标题/标签，`revision+1`，刷新 `generated.at`；保留 frontmatter 未知字段。
-**delete**：默认软删除（`status: deprecated` + 移入 `okf/trash/<name>.md.orig`，可追溯）；`hard: true` 真删文件。
-**warm**：预热 project/global 两作用域索引，返回各作用域 `records` 与 `keys`（供启动注入）。
+**write**：`key/content/source` 必填（`source` 可为字符串或字符串数组，pi 工具与 RPC 均支持）；`scope` 仅允许 `project|global`（默认 `project`）；`key` 必须为稳定语义标识（`[A-Za-z0-9][A-Za-z0-9_-]*`，≤80 字符），路径/文件名形态返回 `INVALID_ARGS`（附 `hint`，不落盘）；同 project+key 已存在且未 `overwrite` → `CONFLICT`（附既有 id）；`write.sourceConflict` 控制同源保护（`off`/`warn`/`conflict`，内置默认 `warn`，本项目配置为 `conflict`）：若本次 `source` 中的文件已被同项目 active 记录引用且 key 不同，`warn` 在 `data.warnings` 提示复用已有记录、`conflict` 返回 `CONFLICT`（附既有 `id/key/path/sources` 与 `hint: call memory_update with this id`）；仅比对项目内存在的文件，命令/URL 等非文件来源不参与；同源保护与 `warm` 注入 keys 均忽略 key 非法的历史记录；新记录生成 `id=mem_<8hex>`、`revision=1`。
+**read**：支持 `key` 精确 / `query` 子串（大小写不敏感）/ `scope`（`all` 默认、`project`、`global`）/ `limit`（正整数，否则 `INVALID_ARGS`）；默认 `scope="all"` 合并 project → global（项目记录在前，同 key 项目优先、跳过全局同名 key）；返回条目含 `path` 与 `exists`（核对文件是否存在）；空结果 `NOT_FOUND`。
+**update**：`id` 或 `key` 定位；0 条 `NOT_FOUND`、多条 `AMBIGUOUS`（返回候选 id 列表）；`scope` 同 write；更新内容（空正文返回 `INVALID_ARGS`）/来源/标题/标签，`revision+1`，刷新 `generated.at`；保留 frontmatter 未知字段；若目标记录 key 为历史遗留的非语义格式（如路径/文件名），返回 `INVALID_ARGS` 并提示删除后以语义 key 重建（防止旧路径 key 被继续维护）。
+**delete**：默认软删除（`status: deprecated` + 移入 `okf/trash/<name>.md.orig`，可追溯；同名归档已存在时自动改名不覆盖）；`hard: true` 真删文件。
+**warm**：预热 project/global 两作用域索引，返回各作用域 `records` 与 `keys`（供启动注入；`keys` 过滤掉 key 非法的历史记录，避免引导模型复用路径 key）。
 **status**：返回 project、projectId、bundle/index/lock 路径、记录数与 keys（供 `/memory where`）。
 
-### 3.4 `pi_ltm/okf_cli.py`（L1 OKF 边界）
+### 3.4 `ltm_core/okf_cli.py`（L1 OKF 边界）
 
 **职责**：唯一允许出现 OKF 语义的模块。全部通过 `shell=False` 子进程调用 `pi-okf` CLI：
 
@@ -188,7 +188,7 @@ pi 每次新会话从零开始，Agent 无法复用已确认的项目知识。�
 
 CLI 定位顺序：`ltm.config.json` 的 `okfCli`（相对插件根）→ `PI_LTM_NODE` + 本地路径 → PATH 上的 `pi-okf`。
 
-### 3.5 `pi_ltm/concept.py`（L1 文档层）
+### 3.5 `ltm_core/concept.py`（L1 文档层）
 
 **职责**：固定 schema 的 frontmatter **文本发射**（非解析，不构成自研 OKF 组件）；原子写；正文切分。
 
@@ -197,7 +197,7 @@ CLI 定位顺序：`ltm.config.json` 的 `okfCli`（相对插件根）→ `PI_LT
 - `build_body()`：`# Content` 正文 + `# Citations` 编号来源列表；
 - `split_body()/extract_content()`：剥 frontmatter、剥 Citations、提取正文。
 
-### 3.6 `pi_ltm/project.py`（L2 项目标识与路径安全）
+### 3.6 `ltm_core/project.py`（L2 项目标识与路径安全）
 
 **职责**：
 
@@ -207,7 +207,7 @@ CLI 定位顺序：`ltm.config.json` 的 `okfCli`（相对插件根）→ `PI_LT
 - `allowed_roots()`：白名单 = 当前 cwd + 插件父目录 + `PI_LTM_ALLOWED_ROOTS`（`os.pathsep` 分隔）+ `ltm.config.json` 的 `allowedRoots`；
 - `assert_allowed()`：目标路径必须等于或位于某白名单根内，否则抛 `PATH_FORBIDDEN`（**目标外文件零写入**）。
 
-### 3.7 `pi_ltm/lock.py`（L2 并发控制）
+### 3.7 `ltm_core/lock.py`（L2 并发控制）
 
 - 进程内：Python 单线程执行模型 + `with file_lock(...)` 上下文保证同进程串行；
 - 跨进程：`os.open(path, O_CREAT|O_EXCL|O_WRONLY)` 独占创建锁文件；
@@ -215,16 +215,16 @@ CLI 定位顺序：`ltm.config.json` 的 `okfCli`（相对插件根）→ `PI_LT
 - 陈旧抢占：锁文件 mtime 超过 `stale_ms`（默认 10000ms）视为陈旧，直接抢占（防 WSL 异常退出死锁）；
 - 释放：`close(fd)` + `unlink`，异常路径经 `finally` 保证。
 
-### 3.8 `pi_ltm/cache.py`（L2 索引缓存）
+### 3.8 `ltm_core/cache.py`（L2 索引缓存）
 
 - 缓存文件：`<scope>/.index/memory-index.json`，结构 `{version: 1, builtAt, entries: {rel: {mtime, size, record}}}`；
 - 增量校验：每条目比对 `mtime+size`，未变化直接复用，**仅变更文件**才调 `pi-okf inspect`；
 - 全量可重建：缓存缺失/损坏/被删除时从 OKF 真源重扫（新进程读到持久记录不依赖缓存）；
-- 写回同样走原子写。
+- 写回复用 `concept.atomic_write_text()` 原子写。
 
-### 3.9 `pi_ltm/types.py`（基础类型）
+### 3.9 `ltm_core/types.py`（基础类型）
 
-统一信封构造（`ok()/fail()`）、错误基类 `LtmError(code, message, data)`、常量（`MEMORY_TYPE="Memory"`、`GENERATED_BY="pi-okf-memory"`、`STATUS_ACTIVE/STATUS_DEPRECATED`、`CACHE_VERSION`）、`now_iso()`。
+统一信封构造（`ok()/fail()`）、错误基类 `LtmError(code, message, data)`、常量（`MEMORY_TYPE="Memory"`、`GENERATED_BY="process:pi-okf-memory"`、`STATUS_ACTIVE/STATUS_DEPRECATED`、`CACHE_VERSION`）、`now_iso()`。
 
 ### 3.10 `ops/`（L5 运维层）
 
@@ -245,7 +245,7 @@ type: Memory                        # OKF 唯一必填字段
 title: 会话测试入口                  # 人类可读标题
 description: 登录会话测试文件的路径与运行命令
 generated:                          # OKF v0.2 推荐（替代 v0.1 timestamp）
-  by: pi-okf-memory
+  by: process:pi-okf-memory
   at: 2026-11-18T10:00:00.000Z
 id: mem_7f3a2c91                     # 全局唯一，生产者扩展
 key: session-test-entry              # 项目内语义唯一，定位主键
@@ -303,7 +303,7 @@ revision: 1                          # 更新计数，随每次 update 递增
 ~/.pi/ltm/                             # 全局作用域，结构相同
 ```
 
-**分级原则**：写入默认项目作用域；读取默认 project → global 合并（同 key 项目优先，以 projectId 匹配为准）；`scope` 参数可显式切换/合并。
+**分级原则**：写入默认项目作用域；读取默认 `scope: "all"` 合并 project → global（project 在前，同 key 项目优先、跳过全局同名 key，按 `limit` 截断）；`scope: "project"` / `"global"` 可只查单一作用域；项目记录归属以 `projectId` 匹配（兼容 Windows/WSL 两种路径拼写）。
 
 ### 4.3 OKF v0.2 合规要点
 
@@ -346,7 +346,9 @@ revision: 1                          # 更新计数，随每次 update 递增
 
 \* 必填。所有参数经 typebox schema 校验，错参数**不执行** handler 逻辑。
 
-工具描述与 `promptGuidelines` 内置纪律：先读后写防重复、引用前核对 `exists` / `source_status` 与文件、项目变化后走 update 而非重复 write、来源变化时带 `confirm` + `reason`、写入前按 `kind` 分类并拒绝敏感内容。
+工具描述与 `promptGuidelines` 内置纪律：先读后写防重复、引用前核对 `exists` / `source_status` 与文件、项目变化后走 update 而非重复 write、来源变化时带 `confirm` + `reason`、写入前按 `kind` 分类并拒绝敏感内容；`key` 必须为稳定语义标识且禁止文件路径/文件名，同源或同主题优先复用已有 key 并 `memory_update`。
+
+> `source` 在 `memory_write` / `memory_update` 的 pi 工具 schema 与直接 RPC 中均接受字符串或字符串数组；`memory_read` 默认 `scope="all"`；`/memory show|delete` 缺少 key 时返回用法提示而不发起 RPC。
 
 ### 5.2 `/memory` 命令（交互层）
 
@@ -362,7 +364,7 @@ revision: 1                          # 更新计数，随每次 update 递增
 
 ```
 请求(stdin):  {"op": "write", "cwd": "/mnt/c/.../pi-ltm", "args": {"key": "...", "content": "...", "source": "..."}}
-响应(stdout): {"ok": true, "code": "OK", "message": "", "data": {"path": "/mnt/c/.../okf/memory/xxx.md"}}
+响应(stdout): {"ok": true, "code": "OK", "message": "", "data": {"path": "/mnt/c/.../okf/xxx.md"}}
 ```
 
 桥接层附加错误：`TIMEOUT`（RPC 超时）、`SPAWN_FAILED`（python3 不可用）、`BAD_OUTPUT`（stdout 非 JSON）。
@@ -375,8 +377,8 @@ revision: 1                          # 更新计数，随每次 update 递增
 | `BAD_REQUEST` | stdin 非 JSON | 协议错误 |
 | `UNKNOWN_OP` | op 未注册 | 协议错误 |
 | `DISABLED` | 配置中 `enabled: false` | 记忆已关闭，拒绝写/读/改/删 |
-| `INVALID_ARGS` | 必填缺失/二选一缺失 | 参数错误，不落盘 |
-| `CONFLICT` | 同 project+key 已存在 | 引导 memory_update |
+| `INVALID_ARGS` | 必填缺失/二选一缺失/`key` 为路径或文件名形态 | 参数错误，不落盘 |
+| `CONFLICT` | 同 project+key 已存在，或 `write.sourceConflict=conflict` 时同源文件已被其他 key 引用 | 附既有 id/key/path 与 hint，引导 memory_update |
 | `NOT_FOUND` | 无匹配记录 | 显式缺口，禁止臆测 |
 | `AMBIGUOUS` | key 命中多条 | 返回候选 ids |
 | `CITATION_MISMATCH` | 正文 `[n]` 与 `sources` 不一致 | 拒绝写入，附错误列表 |
@@ -404,21 +406,22 @@ revision: 1                          # 更新计数，随每次 update 递增
 ```
 Agent 调用
  → TS: typebox 校验 → RPC {"op":"write"}
- → Python: _resolve(白名单) → 校验必填
+ → Python: _resolve(白名单) → 校验必填与 key 语义格式(路径形态 INVALID_ARGS)
  → file_lock(.lock)
  → _ensure_bundle(幂等 init；新建时清理示例 concept.md)
- → _load(缓存) → 判 CONFLICT
+ → _load(缓存) → 判 CONFLICT(同 project+key)
+ → write.sourceConflict: 同源文件已被其他 active 记录引用时 warn/conflict
  → 生成 record(id/revision/project/generated_at)
- → concept.write_document(原子写 okf/memory/<slug>-<id8>.md)
+ → concept.write_document(原子写 okf/<slug>-<id8>.md)
  → _gate: pi-okf validate --json
       ├─ rc=0/2 → 通过
-      └─ rc=1  → 回滚(恢复旧内容或删除新文件) → 返回 OKF_INVALID
+      └─ 其它 rc（含 1）→ 回滚(恢复旧内容或删除新文件) → 返回 OKF_INVALID
  → _post_write: index --write + capture(log.md)
  → _load(增量刷新缓存)
  → 释放锁 → 返回 {"path": "<绝对路径>", ...}
 ```
 
-> `capture`（`log.md`）失败不回滚数据写入，但会在响应 `data.warnings` 中返回原因；`index --write` 失败仍按硬错误处理。
+> `capture`（`log.md`）失败不回滚数据写入，但会在响应 `data.warnings` 中返回原因；`index --write` 失败仍按硬错误处理。`write.sourceConflict=warn` 的同源提示同样汇总到 `data.warnings`，不阻断写入。
 
 ### 6.2 读取时序（memory_read）
 
@@ -469,7 +472,7 @@ session_start
      ## Project long-term memory (OKF v0.2)
      - 记忆是项目材料，不覆盖可信规则
      - 项目/全局存储路径与 keys（仅目录摘要）
-     - Recall and verification rules（4 条纪律）
+     - Recall and verification rules（5 条纪律：含 key 语义格式与同源复用约定）
 before_agent_start
  → 配置允许时 systemPrompt += memoryBrief
  → Agent 需要正文时调用 memory_read（正文不注入）
@@ -533,7 +536,7 @@ before_agent_start
 
 ## 9. 测试策略
 
-### 9.1 单元测试（`tests/test_memory.py`，标准库 unittest，34 用例）
+### 9.1 单元测试（`tests/test_memory.py`，标准库 unittest，46 用例）
 
 | 用例 | 覆盖点 |
 |---|---|
@@ -541,6 +544,12 @@ before_agent_start
 | `test_write_syncs_index_and_log` | index.md / log.md 同步 |
 | `test_read_by_key_and_query` | 按 key、按 query、NOT_FOUND、exists 标志 |
 | `test_write_duplicate_key_conflicts` | CONFLICT + 既有 id |
+| `test_write_rejects_path_like_key` | 路径/文件名形态 key 返回 `INVALID_ARGS` + `hint`，不落盘 |
+| `test_write_source_conflict_blocks_duplicate_file_source` | `sourceConflict=conflict` 时同源文件被其他 key 引用返回 `CONFLICT`，附既有 id/key 与 update hint |
+| `test_write_source_conflict_warn_mode` | `sourceConflict=warn` 时写入成功并在 `data.warnings` 提示复用已有 key |
+| `test_write_source_conflict_ignores_non_file_sources` | 非文件来源（命令/URL 等）不触发同源冲突 |
+| `test_update_rejects_legacy_path_like_key` | 历史路径 key 记录拒绝更新（`INVALID_ARGS` + 删除重建 hint），原内容不变 |
+| `test_legacy_path_key_ignored_by_warm_and_source_guard` | 历史路径 key 不进 warm 注入 keys、不阻塞同源新写入，且仍可软删除 |
 | `test_update_locates_record_and_bumps_revision` | 定位更新、revision 2、新内容可重读 |
 | `test_update_missing_record` | NOT_FOUND |
 | `test_soft_delete_moves_to_trash` | 软删除落 trash、`.md.orig`、读不到 |
@@ -572,7 +581,7 @@ before_agent_start
 | `test_read_query_uses_index_first` | query 命中索引标题时只解析候选，未命中回退全量 |
 | `test_cache_rebuild_and_cross_process_read` | 缓存重建 + **新进程读到持久记录** |
 
-扩展侧测试单独放在 `tests/extension.test.mjs`（7 用例），覆盖项目级配置覆盖、`enabled: false` 不注册工具、`injectOnSessionStart: false` 不注入、`buildBrief` 预算截断/固定段超限停止、Debug Report 落盘与 key 转义；运行 `npm run test:extension`，依赖 Node ≥22.19 的 `--experimental-strip-types`。
+扩展侧测试单独放在 `tests/extension.test.mjs`（10 用例），覆盖项目级配置覆盖、`enabled: false` 不注册工具、`injectOnSessionStart: false` 不注入、`buildBrief` 预算截断/固定段超限停止、Debug Report 落盘、key 转义、`/memory show|delete` 空 key 守卫、`source` 数组 schema，以及注入规则/`memory_write` 工具描述禁止路径 key；运行 `npm run test:extension`，依赖 Node ≥22.19 的 `--experimental-strip-types`。
 
 ### 9.2 会话测试（`tests/test_session.py` → 迁移后 `tests/auth/test_session.py`）
 
@@ -585,6 +594,8 @@ before_agent_start
 | 1 建库 | 读测试文件与测试说明 → `memory_write`（key=`session-test-entry`） | 返回**实际保存路径**（截图 1） |
 | 2 新会话 | 重启 pi → 新会话 `memory_read` → 核对 `exists` + 文件 | 启动注入摘要 + 查询回执（截图 2） |
 | 3 更新 | 迁移测试到 `tests/auth/test_session.py` + 改测试说明 → 跑新命令 → `memory_update` | path/命令/sources/revision 四变（截图 3） |
+
+> 说明：key 语义格式校验与 `write.sourceConflict` 同源保护属于工程增强，用于防止模型把文件路径当 key 或静默产生重复记录；q4-1 三步验证不依赖它们，作业要求仍以「写入/读取/更新/删除 + 来源」为准。
 
 ---
 
@@ -672,7 +683,7 @@ pi-ltm/
 ├── .pi/settings.json       # {"packages": ["npm:pi-okf"]}
 ├── .pi/ltm/ltm.config.json # 运行时配置
 ├── src/extension.ts        # L4 TS 桥接（4 工具 + /memory + 注入）
-├── pi_ltm/
+├── ltm_core/
 │   ├── __init__.py
 │   ├── types.py            # 信封/错误/常量
 │   ├── project.py          # 路径 + 白名单 + projectId
@@ -685,9 +696,9 @@ pi-ltm/
 ├── ops/{__init__,export,verify}.py
 ├── tests/
 │   ├── __init__.py
-│   ├── test_memory.py      # LTM 单元测试（34 用例）
-│   ├── test_session.py     # 会话测试（迁移前）
-│   └── auth/{__init__.py, test_session.py}  # 迁移后
+│   ├── test_memory.py      # LTM 单元测试（46 用例）
+│   ├── extension.test.mjs  # 扩展侧测试（10 用例，Node 运行）
+│   └── auth/{__init__.py, test_session.py}  # 会话测试（已从 tests/test_session.py 迁移）
 └── docs/{架构说明.md, 测试说明.md}
 ```
 
@@ -710,9 +721,12 @@ pi-ltm/
   },
   "lock": { "timeoutMs": 5000, "staleMs": 10000, "retries": 8 },
   "gate": { "validateOnWrite": true, "rollbackOnInvalid": true },
+  "write": { "sourceConflict": "warn" },
   "rpcTimeoutMs": 20000
 }
 ```
+
+> `write.sourceConflict` 取 `off` / `warn` / `conflict`，内置默认 `warn`；本项目 `.pi/ltm/ltm.config.json` 设为 `conflict`（工程增强）。同源保护仅比对项目内存在的文件来源。
 
 ## 附录 C：实现修正记录（v1.0.0 落地实测）
 

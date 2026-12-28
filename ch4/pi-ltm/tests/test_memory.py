@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import os
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ from unittest import mock
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_ROOT))
 
-from ltm_core import memory
+from ltm_core import memory, okf_cli
 
 OKF_CLI = PLUGIN_ROOT / "node_modules" / "pi-okf" / "dist" / "cli.js"
 
@@ -31,6 +32,7 @@ class MemoryCoreTest(unittest.TestCase):
         cls.tmp = Path(tempfile.mkdtemp(prefix="pi-ltm-test-"))
         os.environ["PI_LTM_ALLOWED_ROOTS"] = str(cls.tmp)
         cls.config = memory.load_config(PLUGIN_ROOT, str(cls.tmp))
+        cls.config["scopes"]["global"]["root"] = str(cls.tmp / "global-store")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -108,12 +110,170 @@ class MemoryCoreTest(unittest.TestCase):
         self.assertFalse(missing["ok"])
         self.assertEqual(missing["code"], "NOT_FOUND")
 
+    def test_read_merges_project_and_global_with_project_priority(self) -> None:
+        project_shared = self._write(key="shared-entry", content="project", source="x")
+        self.assertTrue(project_shared["ok"], project_shared)
+        global_shared = memory.write(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "shared-entry", "content": "global", "source": "x", "scope": "global"},
+            self.config,
+        )
+        self.assertTrue(global_shared["ok"], global_shared)
+        global_only = memory.write(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "global-only", "content": "global-only", "source": "x", "scope": "global"},
+            self.config,
+        )
+        self.assertTrue(global_only["ok"], global_only)
+
+        merged = memory.read(PLUGIN_ROOT, str(self.tmp), {}, self.config)
+        self.assertTrue(merged["ok"], merged)
+        self.assertEqual(merged["data"]["count"], 2)
+        by_key = {item["key"]: item for item in merged["data"]["items"]}
+        self.assertEqual(by_key["shared-entry"]["content"], "project")
+        self.assertIn("global-only", by_key)
+
+        project_only = memory.read(PLUGIN_ROOT, str(self.tmp), {"scope": "project"}, self.config)
+        self.assertEqual(project_only["data"]["count"], 1)
+        global_scope = memory.read(PLUGIN_ROOT, str(self.tmp), {"scope": "global"}, self.config)
+        self.assertEqual(global_scope["data"]["count"], 2)
+
+    def test_invalid_limit_rejected(self) -> None:
+        self._write()
+        for bad in ("abc", 0, -1, True):
+            result = memory.read(
+                PLUGIN_ROOT,
+                str(self.tmp),
+                {"key": "session-test-entry", "limit": bad},
+                self.config,
+            )
+            self.assertFalse(result["ok"], bad)
+            self.assertEqual(result["code"], "INVALID_ARGS")
+
     def test_write_duplicate_key_conflicts(self) -> None:
         self._write()
         second = self._write()
         self.assertFalse(second["ok"])
         self.assertEqual(second["code"], "CONFLICT")
         self.assertTrue(second["data"]["id"].startswith("mem_"))
+
+    def test_write_rejects_path_like_key(self) -> None:
+        for bad_key in ("tests/auth/test_session.py", "tests\\auth\\test_session.py", "docs/测试说明.md"):
+            result = self._write(key=bad_key)
+            self.assertFalse(result["ok"], bad_key)
+            self.assertEqual(result["code"], "INVALID_ARGS")
+            self.assertIn("semantic", result["message"])
+            self.assertIn("never use file paths", result["data"]["hint"])
+            self.assertFalse((self.tmp / ".pi").exists())
+
+    def test_write_source_conflict_blocks_duplicate_file_source(self) -> None:
+        self._source_file("v1")
+        first = self._write(key="session-test-entry", source="docs/note.md")
+        self.assertTrue(first["ok"], first)
+        config = copy.deepcopy(self.config)
+        config["write"]["sourceConflict"] = "conflict"
+        second = memory.write(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "other-entry", "content": "other", "source": "docs/note.md"},
+            config,
+        )
+        self.assertFalse(second["ok"], second)
+        self.assertEqual(second["code"], "CONFLICT")
+        self.assertEqual(second["data"]["id"], first["data"]["id"])
+        self.assertEqual(second["data"]["key"], "session-test-entry")
+        self.assertIn("memory_update", second["data"]["hint"])
+        listed = memory.read(PLUGIN_ROOT, str(self.tmp), {"query": "other"}, self.config)
+        self.assertFalse(listed["ok"])
+
+    def test_write_source_conflict_warn_mode(self) -> None:
+        self._source_file("v1")
+        first = self._write(key="session-test-entry", source="docs/note.md")
+        self.assertTrue(first["ok"], first)
+        config = copy.deepcopy(self.config)
+        config["write"]["sourceConflict"] = "warn"
+        second = memory.write(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "other-entry", "content": "other", "source": "docs/note.md"},
+            config,
+        )
+        self.assertTrue(second["ok"], second)
+        self.assertIn(
+            "already referenced by memory record session-test-entry",
+            second["data"]["warnings"][0],
+        )
+
+    def test_update_rejects_legacy_path_like_key(self) -> None:
+        self._source_file("v1")
+        created = self._write(key="session-test-entry", source="docs/note.md")
+        self.assertTrue(created["ok"], created)
+        path = Path(created["data"]["path"])
+        text = path.read_text(encoding="utf-8").replace(
+            'key: "session-test-entry"', 'key: "tests/auth/test_session.py"'
+        )
+        path.write_text(text, encoding="utf-8")
+        updated = memory.update(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "tests/auth/test_session.py", "content": "new"},
+            self.config,
+        )
+        self.assertFalse(updated["ok"], updated)
+        self.assertEqual(updated["code"], "INVALID_ARGS")
+        self.assertIn("legacy", updated["data"]["hint"])
+        reloaded = memory.read(
+            PLUGIN_ROOT, str(self.tmp), {"key": "tests/auth/test_session.py"}, self.config
+        )
+        self.assertIn("tests/test_session.py", reloaded["data"]["items"][0]["content"])
+
+    def test_legacy_path_key_ignored_by_warm_and_source_guard(self) -> None:
+        self._source_file("v1")
+        created = self._write(key="session-test-entry", source="docs/note.md")
+        self.assertTrue(created["ok"], created)
+        path = Path(created["data"]["path"])
+        text = path.read_text(encoding="utf-8").replace(
+            'key: "session-test-entry"', 'key: "tests/auth/test_session.py"'
+        )
+        path.write_text(text, encoding="utf-8")
+        warmed = memory.warm(PLUGIN_ROOT, str(self.tmp), {}, self.config)
+        self.assertTrue(warmed["ok"], warmed)
+        self.assertNotIn(
+            "tests/auth/test_session.py", warmed["data"]["scopes"]["project"]["keys"]
+        )
+        config = copy.deepcopy(self.config)
+        config["write"]["sourceConflict"] = "conflict"
+        replacement = memory.write(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "other-entry", "content": "replacement", "source": "docs/note.md"},
+            config,
+        )
+        self.assertTrue(replacement["ok"], replacement)
+        deleted = memory.delete(
+            PLUGIN_ROOT, str(self.tmp), {"key": "tests/auth/test_session.py"}, self.config
+        )
+        self.assertTrue(deleted["ok"], deleted)
+
+    def test_write_source_conflict_ignores_non_file_sources(self) -> None:
+        config = copy.deepcopy(self.config)
+        config["write"]["sourceConflict"] = "conflict"
+        first = memory.write(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "alpha-entry", "content": "alpha", "source": "x"},
+            config,
+        )
+        self.assertTrue(first["ok"], first)
+        second = memory.write(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "beta-entry", "content": "beta", "source": "x"},
+            config,
+        )
+        self.assertTrue(second["ok"], second)
 
     def test_write_rejects_out_of_range_citation(self) -> None:
         result = self._write(content="see [2] for details")
@@ -264,13 +424,13 @@ class MemoryCoreTest(unittest.TestCase):
         cache_file = self.tmp / ".pi" / "ltm" / ".index" / "memory-index.json"
         cache_file.unlink()
         inspected = []
-        original = memory._inspect
+        original = okf_cli.inspect_json
 
         def counting(plugin_root, file, config):
             inspected.append(file.name)
             return original(plugin_root, file, config)
 
-        with mock.patch.object(memory, "_inspect", side_effect=counting):
+        with mock.patch.object(okf_cli, "inspect_json", side_effect=counting):
             result = memory.read(
                 PLUGIN_ROOT, str(self.tmp), {"key": "alpha-entry"}, self.config
             )
@@ -284,13 +444,13 @@ class MemoryCoreTest(unittest.TestCase):
         cache_file = self.tmp / ".pi" / "ltm" / ".index" / "memory-index.json"
         cache_file.unlink()
         inspected = []
-        original = memory._inspect
+        original = okf_cli.inspect_json
 
         def counting(plugin_root, file, config):
             inspected.append(file.name)
             return original(plugin_root, file, config)
 
-        with mock.patch.object(memory, "_inspect", side_effect=counting):
+        with mock.patch.object(okf_cli, "inspect_json", side_effect=counting):
             result = memory.read(
                 PLUGIN_ROOT, str(self.tmp), {"query": "唯一标题"}, self.config
             )
@@ -422,6 +582,24 @@ class MemoryCoreTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "NOT_FOUND")
 
+    def test_soft_delete_keeps_existing_trash_copy(self) -> None:
+        created = self._write()
+        self.assertTrue(created["ok"], created)
+        target = Path(created["data"]["path"])
+        trash = target.parent / "trash"
+        trash.mkdir(parents=True, exist_ok=True)
+        original = trash / f"{target.name}.orig"
+        original.write_text("older archive", encoding="utf-8")
+
+        deleted = memory.delete(
+            PLUGIN_ROOT, str(self.tmp), {"key": "session-test-entry"}, self.config
+        )
+        self.assertTrue(deleted["ok"], deleted)
+        self.assertEqual(original.read_text(encoding="utf-8"), "older archive")
+        archived = Path(deleted["data"]["path"])
+        self.assertTrue(archived.is_file())
+        self.assertNotEqual(archived, original)
+
     def test_soft_delete_moves_to_trash(self) -> None:
         self._write()
         deleted = memory.delete(PLUGIN_ROOT, str(self.tmp), {"key": "session-test-entry"}, self.config)
@@ -466,6 +644,53 @@ class MemoryCoreTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "INVALID_ARGS")
         self.assertFalse((self.tmp / ".pi").exists())
+
+    def test_invalid_scope_rejected(self) -> None:
+        write = memory.write(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "scope-entry", "content": "x", "source": "x", "scope": "workspace"},
+            self.config,
+        )
+        self.assertFalse(write["ok"])
+        self.assertEqual(write["code"], "INVALID_ARGS")
+        self.assertFalse((self.tmp / ".pi").exists())
+
+        read = memory.read(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "scope-entry", "scope": "workspace"},
+            self.config,
+        )
+        self.assertFalse(read["ok"])
+        self.assertEqual(read["code"], "INVALID_ARGS")
+
+    def test_update_rejects_empty_content(self) -> None:
+        created = self._write()
+        self.assertTrue(created["ok"], created)
+        result = memory.update(
+            PLUGIN_ROOT,
+            str(self.tmp),
+            {"key": "session-test-entry", "content": "   "},
+            self.config,
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "INVALID_ARGS")
+        read = memory.read(PLUGIN_ROOT, str(self.tmp), {"key": "session-test-entry"}, self.config)
+        self.assertEqual(read["data"]["items"][0]["revision"], 1)
+
+    def test_gate_rejects_unexpected_validate_rc(self) -> None:
+        with mock.patch.object(
+            okf_cli,
+            "validate",
+            return_value={"rc": 3, "payload": {"errors": ["boom"]}, "stderr": ""},
+        ):
+            result = self._write()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "OKF_INVALID")
+        okf_dir = self.tmp / ".pi" / "ltm" / "okf"
+        concepts = list(okf_dir.glob("session-test-entry-*.md")) if okf_dir.is_dir() else []
+        self.assertEqual(concepts, [])
 
     def test_disabled_config_blocks_operations(self) -> None:
         config_file = self.tmp / ".pi" / "ltm" / "ltm.config.json"
