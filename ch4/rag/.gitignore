@@ -1,7 +1,8 @@
 .venv/
 .env
 storage/
-output/
+output/*
+!output/*.md
 __pycache__/
 *.pyc
 .probe/
