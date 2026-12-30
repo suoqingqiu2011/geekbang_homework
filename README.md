@@ -6,8 +6,8 @@
 - [ch2：第二章 工具治理 - 新增转账功能版](ch2/tool_governance/)
 - [ch3：第三章 guarded coding harness 框架](ch3/guarded_coding_harness/)
 - [ch4：第四章](ch4/)
-  - [ch4-1：第四章 pi增加项目长期记忆 (pi-Long-Term-Memory)](ch4/pi-ltm/)
-  - [ch4-2：第四章 向量 + 关键词混合检索 RAG](ch4/rag/)
+  - [ch4-1：第四章 - 1 pi增加项目长期记忆 (pi-Long-Term-Memory)](ch4/pi-ltm/)
+  - [ch4-2：第四章 - 2 向量 + 关键词混合检索 RAG](ch4/rag/)
 - [ch5：第五章 Agent 对话轨迹图可视化工具 (agent_trajectory)](ch5/agent_trajectory/)
 
 ## Summary
@@ -172,7 +172,7 @@
 
 ### [ch4：第四章](ch4/)
 
-#### [ch4-1：第四章 pi增加项目长期记忆 (pi-Long-Term-Memory)](ch4/pi-ltm/)
+#### [ch4-1：第四章 - 1 pi增加项目长期记忆 (pi-Long-Term-Memory)](ch4/pi-ltm/)
 
 **【定位】** pi 的项目级长期记忆扩展（pi-okf-memory），基于 **TypeScript 薄桥接 + Python 3 标准库内核**，以 **OKF v0.2 Markdown 知识包**为唯一真源，把已确认的项目知识持久化为可读、可 diff、可追溯的概念文档，并在全新会话中按需召回。
 
@@ -226,7 +226,7 @@
 - **并发与缓存：** `.pi/ltm/.lock` 的 `O_EXCL` 独占锁 + 退避重试 + 陈旧锁抢占，属单机文件锁；索引缓存为 JSON 并按 `mtime+size` 增量校验，可删除重建。
 - **不支持场景：** 不实现自动记忆（由模型主动调用工具）、不恢复任务进度、不实现 RBAC / 白名单审批队列；`key` 必须为稳定语义标识，路径或文件名形态返回 `INVALID_ARGS`。
 
-#### [ch4-2：第四章 向量 + 关键词混合检索 RAG](ch4/rag/)
+#### [ch4-2：第四章 - 2 向量 + 关键词混合检索 RAG](ch4/rag/)
 
 **【定位】** 基于 **Python 3.12 + LlamaIndex 0.12** 的向量与关键词混合检索 RAG，以 `login_demo` 资料副本为唯一检索语料，按建库、查询对比、更新验证三步贯穿完整链路。
 
