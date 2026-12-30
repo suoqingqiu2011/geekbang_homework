@@ -19,8 +19,13 @@
 **【架构】**
 
 ```text
-Bearer 鉴权 → 分层限流 → 边界校验 / 注入检测 → Trace 固化 → 模板渲染 → 动态路由
-  → 重试 / fallback / 熔断 → Provider 适配 → 结构化输出校验与修复 → 分价计费 / 观测
+主链：Bearer 鉴权 → 分层限流 → 边界校验 → Trace 固化 → 注入检测 → 模板渲染（可选）
+  → 动态路由 → 重试 / fallback / 熔断 → Provider 适配 → 结构化输出校验与修复
+  → 分价幂等计费 → 响应（普通 / SSE）
+流式线：SSE 共用主链，额外产出 TTFT 统计、partial_failed 标记与客户端断连取消
+观测线：/healthz /readyz /metrics（延迟直方图）→ summary / traces / daily / outcomes
+  → 成本基线 outcomes --snapshot/--compare
+横切面：配置原子热更新；计费 / Trace / 指标落 SQLite（跨 worker 熔断状态一致）
 ```
 
 **【核心能力】**
@@ -70,8 +75,10 @@ Bearer 鉴权 → 分层限流 → 边界校验 / 注入检测 → Trace 固化 
 **【架构】**
 
 ```text
-参数校验 → 权限状态机 → 业务预检 → 一次性审批 → 执行（幂等去重 / 超时兜底）
-  → 结果脱敏 → decision / execution 两阶段审计
+决策链：参数校验 → 权限状态机（deny → plan → whitelist → RBAC → 业务预检（幂等去重）
+  → 一次性审批 → bypass → allow → default）→ 决策审计
+执行链：执行（超时兜底）→ 结果脱敏 → 执行审计
+工具面：get_order / create_refund / run_shell / transfer 共用同一条决策链与执行链
 ```
 
 **【核心能力】**
@@ -101,7 +108,7 @@ Bearer 鉴权 → 分层限流 → 边界校验 / 注入检测 → Trace 固化 
 
 **【边界说明】**
 
-- **运行依赖：** Python >= 3.11（依赖 `asyncio.timeout`、`StrEnum`、Pydantic v2），需安装 `pydantic pytest anyio`；离线演示无需模型，`--agent` 模式需设置 `DEEPSEEK_API_KEY`。
+- **运行依赖：** Python ≥ 3.11（依赖 `asyncio.timeout`、`StrEnum`、Pydantic v2），需安装 `pydantic pytest anyio`；离线演示无需模型，`--agent` 模式需设置 `DEEPSEEK_API_KEY`。
 - **状态存储：** `ACCOUNTS` 为模块级可变状态，手动测试后余额变动需重启解释器恢复，测试通过 `isolated_accounts` fixture 隔离。
 - **审计落点：** `AuditSink` 为内存列表实现，审计日志不持久化，可按同一接口替换为数据库 sink。
 - **并发：** 尚未引入 `asyncio.Lock` 保护 `ACCOUNTS` 读写，并发下存在超卖风险。
@@ -116,8 +123,11 @@ Bearer 鉴权 → 分层限流 → 边界校验 / 注入检测 → Trace 固化 
 **【架构】**
 
 ```text
-任务入口 → 执行前统一门禁 → 沙箱内工具执行 → 意图三态对账
-  → 测试证据校验（完成契约）→ Checkpoint 持久化 / 跨进程恢复 → 哈希链审计
+执行链：任务入口 → 执行前统一门禁（参数校验 → 沙箱前置 → 重复与预算 → 写审批）
+  → 沙箱内工具执行（ToolRuntime 复核 ALLOW 票据）→ 意图登记与测试证据（完成契约）
+横切面：Checkpoint 于每个安全步骤后持久化；append-only 哈希链审计贯穿全程
+恢复线：resume → 恢复判定（阻断 → 进程退出未确认 → 未销记测试意图
+  → 终态 → 指纹变化 → 待对账 → 预算）→ 续跑
 ```
 
 **【核心能力】**
@@ -153,7 +163,7 @@ Bearer 鉴权 → 分层限流 → 边界校验 / 注入检测 → Trace 固化 
 
 **【边界说明】**
 
-- **运行依赖：** Python >= 3.10，需 smolagents（本地源码或 PyPI）与独立 venv / conda / uv 环境；`--scripted` 离线演示无需 API Key，真实模型演示需在 `.env` 配置 DeepSeek API Key；支持 Windows / Linux / macOS。
+- **运行依赖：** Python ≥ 3.10，需 smolagents（本地源码或 PyPI）与独立 venv / conda / uv 环境；`--scripted` 离线演示无需 API Key，真实模型演示需在 `.env` 配置 DeepSeek API Key；支持 Windows / Linux / macOS。
 - **隔离强度：** v1 为本地沙箱，不实现 Docker / VM 级隔离；本地网络无法完全隔离，子进程仍可访问内网，靠命令白名单、禁止外发命令与部署网络策略兜底。
 - **进程控制：** Windows Job Object 可能因权限受限无法分配，回退 `taskkill /F /T`；符号链接在部分 Windows 环境不可用，相关用例可能 skip。
 - **取消语义：** 取消不撤销已写入内容；真实模型请求在途不可中断，需等本轮返回；取消后未确认进程退出则记 `termination.unconfirmed=true`，禁止同一工作区再次运行；`CANCELLED` 为终态不可续，`PAUSED` 可续。
@@ -161,6 +171,7 @@ Bearer 鉴权 → 分层限流 → 边界校验 / 注入检测 → Trace 固化 
 - **不支持场景：** 不重写或不修改 smolagents 内核源码；不做多租户、分布式调度、Web UI 与自动 Planning，完成契约只校验步骤证据。
 
 ### [ch4：第四章](ch4/)
+
 #### [ch4-1：第四章 pi增加项目长期记忆 (pi-Long-Term-Memory)](ch4/pi-ltm/)
 
 **【定位】** pi 的项目级长期记忆扩展（pi-okf-memory），基于 **TypeScript 薄桥接 + Python 3 标准库内核**，以 **OKF v0.2 Markdown 知识包**为唯一真源，把已确认的项目知识持久化为可读、可 diff、可追溯的概念文档，并在全新会话中按需召回。
@@ -168,8 +179,13 @@ Bearer 鉴权 → 分层限流 → 边界校验 / 注入检测 → Trace 固化 
 **【架构】**
 
 ```text
-TypeScript 薄桥接（工具 / 命令 / 会话钩子）→ Python 3 内核（校验 / 锁 / 原子写 / 索引）
+写入链：TypeScript 薄桥接（工具 / 命令，spawn 子进程 + stdin/stdout JSON）
+  → Python 3 内核（参数校验 / O_EXCL 跨进程锁 / 原子写 / .index 缓存同步）
+  → pi-okf 引擎（validate / index / capture，唯一 OKF 引擎）
   → OKF v0.2 知识包（<project>/.pi/ltm/okf/ 或全局 ~/.pi/ltm/）
+读取链：session_start 预热 → memory_read / /memory show → .index 缓存（可删重建）
+  → 未命中回退全量 index.md → 预算化注入（briefMaxChars，Debug Report 落 last-brief.json）
+横切面：ops.verify / ops.export 校验与导出；开关与配额（enabled / maxKeysPerScope）贯穿读写
 ```
 
 **【核心能力】**
@@ -217,8 +233,11 @@ TypeScript 薄桥接（工具 / 命令 / 会话钩子）→ Python 3 内核（�
 **【架构】**
 
 ```text
-语料副本 → 扫描过滤 / 分块 / 去重 / 元数据回填 → 向量索引 + BM25 索引 → 版本化落盘
-  → 三路召回（向量 / BM25 / 加权 RRF）→ 引用约束生成 → 语料更新后重建与断言验证
+建库链：语料副本 → 扫描过滤 / 分块 / 去重 / 元数据回填
+  → 双路索引（Embedding 后端二选一：本地 BGE / 云端 DashScope）
+  → 版本化落盘（index-<hash8> + manifest → current.json 原子切换）
+查询链：三路召回（向量 / BM25 / 加权 RRF）→ 引用约束生成（DeepSeek 主 / Qwen 备）
+更新链：语料更新 → 全量重建双路索引 → 切换 current.json → A1–A8 断言验证
 ```
 
 **【核心能力】**
@@ -250,9 +269,9 @@ TypeScript 薄桥接（工具 / 命令 / 会话钩子）→ Python 3 内核（�
 
 **【边界说明】**
 
-- **运行依赖：** Python 3.12 独立 `.venv`，核心依赖 LlamaIndex 0.12、BM25、jieba、python-dotenv；本地 Embedding 需 `torch` / `sentence-transformers`，云端 Embedding 需百炼 Key；运行前须准备 `rag/data/` 副本并在 `.env` 填写 `RAG_EMBED_BACKEND` 与 `DEEPSEEK_API_KEY`。
+- **运行依赖：** Python 3.12 独立 `.venv`，核心依赖 LlamaIndex 0.12、BM25、jieba、python-dotenv；本地 Embedding 需 `torch` / `sentence-transformers`，云端 Embedding 需 DashScope Key；运行前须准备 `rag/data/` 副本并在 `.env` 填写 `RAG_EMBED_BACKEND` 与 `DEEPSEEK_API_KEY`。
 - **语料范围：** 仅扫描 `rag/data/**` 副本中的 `.md` / `.ts`，排除 `node_modules`、`dist`、`.git`、`.venv`、`__pycache__`、`storage`、`output`；不修改 `login_demo` 源码。
-- **索引约束：** Embedding 后端二选一（cloud `text-embedding-v3` 1024 维 / local BGE 512 维），切换后端必须重建索引；加载时校验后端、模型、维度、分块参数与语料指纹，不一致即快速失败。
+- **索引约束：** Embedding 后端二选一（云端 `text-embedding-v3` 1024 维 / 本地 BGE 512 维），切换后端必须重建索引；加载时校验后端、模型、维度、分块参数与语料指纹，不一致即快速失败。
 - **引用校验：** 仅实现编号合法性校验，实体核对与结论支持只在固定问题与 step3 断言中实现，尚未通用化。
 - **不支持场景：** 不接 Agent / 工具运行时；不实现 Rerank、评估集与召回率 / 命中率统计、Metadata Filter、查询改写 / 澄清；不接入 Elasticsearch 或外置向量数据库；不做多项目隔离与权限模型。
 
@@ -263,11 +282,15 @@ TypeScript 薄桥接（工具 / 命令 / 会话钩子）→ Python 3 内核（�
 **【架构】**
 
 ```text
-Vue 3 + Vite 6 前端（三栏工作台）→ FastAPI（/api/v1 + 静态托管 / SPA 回退）
-  → schema v1.0 本地 JSON 文件（内置示例只读 / 导入数据可写）
+展示链：Vue 3 + Vite 6 前端（三栏工作台）→ FastAPI（/api/v1 + 静态托管 / SPA 回退）
+  → 服务层（schema v1.0 校验 / 多格式转换器 app/services/converters/）
+  → 本地 JSON 文件（内置示例只读 / 导入数据可写）
+导入链：.json 上传（≤5MB）→ 边界校验 → uuid4 命名 + os.replace 原子落盘（删除导入会话需二次确认）
+转换链：DeepSeek Harness / Pi v3 / Qoder / Codex 日志（≤50MB）→ 解压识别 → 活动分支归并 → schema v1.0
+横切面：threading.Lock 串行化、前后端两层校验、脱敏与 v-html 禁用
 ```
 
-单体架构：Python FastAPI 同时提供接口与前端构建产物托管，无数据库与中间件，前端不依赖第三方 UI 库与外部 CDN，离线可运行。
+单体架构：Python FastAPI 同时提供接口与前端构建产物托管，无数据库与中间件，前端不依赖第三方 UI 库与外部 CDN，离线可运行，以 Docker 多阶段构建 + compose 部署。
 
 **【核心能力】**
 
