@@ -1,5 +1,17 @@
 # AI Agent 全栈工程师训练营的项目交付
+
 ## Navigation
+
+- [ch1：第一章 llm gateway (大模型网关)](ch1/llm-gateway/)
+- [ch2：第二章 工具治理 - 新增转账功能版](ch2/tool_governance/)
+- [ch3：第三章 guarded coding harness 框架](ch3/guarded_coding_harness/)
+- [ch4：第四章](ch4/)
+  - [ch4-1：第四章 pi增加项目长期记忆 (pi-Long-Term-Memory)](ch4/pi-ltm/)
+  - [ch4-2：第四章 向量 + 关键词混合检索 RAG](ch4/rag/)
+- [ch5：第五章 Agent 对话轨迹图可视化工具 (agent_trajectory)](ch5/agent_trajectory/)
+
+## Summary
+
 ### [ch1：第一章 llm gateway (大模型网关)](ch1/llm-gateway/)
 
 **【定位】** 自建 LLM 网关（llm-gateway），基于 **Python + FastAPI**，对外暴露 **OpenAI 兼容的 HTTP / SSE 接口**，通过 Adapter 模式统一接入 **DeepSeek、OpenAI、Kimi、Qwen、GLM、Anthropic、Ollama** 七家供应商，把鉴权、限流、校验、渲染、路由、容错、计费与观测收敛为一条统一调用链路。
